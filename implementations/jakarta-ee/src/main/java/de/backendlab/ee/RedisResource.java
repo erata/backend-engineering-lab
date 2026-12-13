@@ -17,6 +17,12 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.MediaType;
 
+import redis.clients.jedis.ConnectionPoolConfig;
+import redis.clients.jedis.DefaultJedisClientConfig;
+import redis.clients.jedis.RedisClient;
+import redis.clients.jedis.exceptions.JedisException;
+import redis.clients.jedis.params.SetParams;
+
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -29,26 +35,25 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+
 import javax.sql.DataSource;
 
-import redis.clients.jedis.ConnectionPoolConfig;
-import redis.clients.jedis.DefaultJedisClientConfig;
-import redis.clients.jedis.RedisClient;
-import redis.clients.jedis.exceptions.JedisException;
-import redis.clients.jedis.params.SetParams;
-
 /**
- * Lab 08 on WildFly: Redis as a shared cache with <b>Jedis</b>, a client that borrows one connection per command from
- * a pool (Spring's Lettuce and .NET's StackExchange.Redis multiplex all requests over one connection).
- * Same contract as the other ports: cache-aside on {@code lab:product:{id}}, MySQL + 100 ms on a miss, 30 s TTL,
- * {@code lab:loads:{id}} counts loads across instances, modes none | local | distributed ({@code SET NX PX} lock).
+ * Lab 08 on WildFly: Redis as a shared cache with <b>Jedis</b>, a client that borrows one
+ * connection per command from a pool (Spring's Lettuce and .NET's StackExchange.Redis multiplex all
+ * requests over one connection). Same contract as the other ports: cache-aside on {@code
+ * lab:product:{id}}, MySQL + 100 ms on a miss, 30 s TTL, {@code lab:loads:{id}} counts loads across
+ * instances, modes none | local | distributed ({@code SET NX PX} lock).
+ *
  * <ul>
- *   <li>Connect and socket timeouts are 500 ms, like the other ports (Jedis default is 2 s).</li>
- *   <li>Pool size {@code REDIS_POOL_MAX} (default 8, the Jedis default); waiting for a free connection is bounded
- *       to 500 ms, after which the request falls back to MySQL like any other Redis failure.</li>
+ *   <li>Connect and socket timeouts are 500 ms, like the other ports (Jedis default is 2 s).
+ *   <li>Pool size {@code REDIS_POOL_MAX} (default 8, the Jedis default); waiting for a free
+ *       connection is bounded to 500 ms, after which the request falls back to MySQL like any other
+ *       Redis failure.
  * </ul>
- * The lock is released with an atomic compare-and-delete script. Remaining lab simplification: a fixed 3 s lease and
- * no fencing token.
+ *
+ * The lock is released with an atomic compare-and-delete script. Remaining lab simplification: a
+ * fixed 3 s lease and no fencing token.
  */
 @Path("lab/redis")
 @Produces(MediaType.APPLICATION_JSON)
@@ -58,33 +63,42 @@ public class RedisResource {
     private static final long TTL_MS = 30_000;
     private static final long LEASE_MS = 3_000;
     private static final AtomicLong FALLBACKS = new AtomicLong();
+
     /** Delete the lock only if it still holds this caller's token (atomic in Redis). */
     static final String RELEASE_LOCK =
             "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+
     private static final Jsonb JSON = JsonbBuilder.create();
 
     @Resource(lookup = "java:app/jdbc/LabDS")
     DataSource ds;
 
     private final String instance = System.getenv().getOrDefault("HOSTNAME", "local");
-    private final ConcurrentHashMap<String, CompletableFuture<String>> inflight = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<String>> inflight =
+            new ConcurrentHashMap<>();
     private int poolMax;
     private RedisClient redis;
 
     @PostConstruct
     void init() {
-        // Created on first use of the bean (CDI instantiates lazily); the pool opens connections on demand, so a
+        // Created on first use of the bean (CDI instantiates lazily); the pool opens connections on
+        // demand, so a
         // deployment without Redis never connects.
         poolMax = Integer.parseInt(System.getenv().getOrDefault("REDIS_POOL_MAX", "8"));
         var pool = new ConnectionPoolConfig();
         pool.setMaxTotal(poolMax);
         pool.setMaxIdle(poolMax);
         pool.setMaxWait(Duration.ofMillis(500));
-        redis = RedisClient.builder()
-                .hostAndPort(System.getenv().getOrDefault("REDIS_HOST", "localhost"), 6379)
-                .clientConfig(DefaultJedisClientConfig.builder().connectionTimeoutMillis(500).socketTimeoutMillis(500).build())
-                .poolConfig(pool)
-                .build();
+        redis =
+                RedisClient.builder()
+                        .hostAndPort(System.getenv().getOrDefault("REDIS_HOST", "localhost"), 6379)
+                        .clientConfig(
+                                DefaultJedisClientConfig.builder()
+                                        .connectionTimeoutMillis(500)
+                                        .socketTimeoutMillis(500)
+                                        .build())
+                        .poolConfig(pool)
+                        .build();
     }
 
     @PreDestroy
@@ -102,7 +116,8 @@ public class RedisResource {
 
     @GET
     @Path("product/{id}")
-    public Map<String, Object> product(@PathParam("id") long id, @DefaultValue("distributed") @QueryParam("mode") String mode)
+    public Map<String, Object> product(
+            @PathParam("id") long id, @DefaultValue("distributed") @QueryParam("mode") String mode)
             throws InterruptedException {
         lab();
         if (!Set.of("none", "local", "distributed").contains(mode)) {
@@ -115,22 +130,43 @@ public class RedisResource {
             String source = "redis";
             if (value == null) {
                 source = "loaded-or-waited";
-                value = switch (mode) {
-                    case "none" -> load(id, key);
-                    case "local" -> local(id, key);
-                    default -> distributed(id, key);
-                };
+                value =
+                        switch (mode) {
+                            case "none" -> load(id, key);
+                            case "local" -> local(id, key);
+                            default -> distributed(id, key);
+                        };
             }
-            return Map.of("value", value, "source", source, "instance", instance, "ms", (System.nanoTime() - t0) / 1e6);
+            return Map.of(
+                    "value",
+                    value,
+                    "source",
+                    source,
+                    "instance",
+                    instance,
+                    "ms",
+                    (System.nanoTime() - t0) / 1e6);
         } catch (JedisException e) {
             // Fail open, as in the other ports: serve from MySQL without caching.
             FALLBACKS.incrementAndGet();
-            return Map.of("value", productJson(id, name(id)), "source", "db-fallback", "instance", instance,
-                    "ms", (System.nanoTime() - t0) / 1e6, "error", e.getClass().getSimpleName());
+            return Map.of(
+                    "value",
+                    productJson(id, name(id)),
+                    "source",
+                    "db-fallback",
+                    "instance",
+                    instance,
+                    "ms",
+                    (System.nanoTime() - t0) / 1e6,
+                    "error",
+                    e.getClass().getSimpleName());
         }
     }
 
-    /** Serialized with JSON-B, so quotes, backslashes and control characters in product names are escaped. */
+    /**
+     * Serialized with JSON-B, so quotes, backslashes and control characters in product names are
+     * escaped.
+     */
     private static String productJson(long id, String name) {
         Map<String, Object> product = new LinkedHashMap<>();
         product.put("id", id);
@@ -139,7 +175,8 @@ public class RedisResource {
     }
 
     private String name(long id) {
-        try (var c = ds.getConnection(); var st = c.prepareStatement("SELECT name FROM products WHERE id=?")) {
+        try (var c = ds.getConnection();
+                var st = c.prepareStatement("SELECT name FROM products WHERE id=?")) {
             st.setLong(1, id);
             try (var rs = st.executeQuery()) {
                 rs.next();
@@ -230,25 +267,49 @@ public class RedisResource {
     public Map<String, Object> loads(@DefaultValue("42") @QueryParam("id") long id) {
         lab();
         String v = redis.get("lab:loads:" + id);
-        return Map.of("id", id, "loads", v == null ? 0 : Long.parseLong(v), "fallbacks", FALLBACKS.get(),
-                "client", "Jedis", "poolMax", poolMax);
+        return Map.of(
+                "id",
+                id,
+                "loads",
+                v == null ? 0 : Long.parseLong(v),
+                "fallbacks",
+                FALLBACKS.get(),
+                "client",
+                "Jedis",
+                "poolMax",
+                poolMax);
     }
 
-    /** Lock regression check, same as Spring: a stale owner must not delete the lock of the next owner. */
+    /**
+     * Lock regression check, same as Spring: a stale owner must not delete the lock of the next
+     * owner.
+     */
     @POST
     @Path("lock-check")
-    public Map<String, Object> lockCheck(@DefaultValue("42") @QueryParam("id") long id) throws InterruptedException {
+    public Map<String, Object> lockCheck(@DefaultValue("42") @QueryParam("id") long id)
+            throws InterruptedException {
         lab();
         String lock = "lab:lockcheck:" + id;
         redis.del(lock);
         redis.set(lock, "A", SetParams.setParams().nx().px(200));
         Thread.sleep(300);
-        boolean bAcquired = "OK".equals(redis.set(lock, "B", SetParams.setParams().nx().px(LEASE_MS)));
-        long releasedByA = ((Number) redis.eval(RELEASE_LOCK, List.of(lock), List.of("A"))).longValue();
+        boolean bAcquired =
+                "OK".equals(redis.set(lock, "B", SetParams.setParams().nx().px(LEASE_MS)));
+        long releasedByA =
+                ((Number) redis.eval(RELEASE_LOCK, List.of(lock), List.of("A"))).longValue();
         String holder = redis.get(lock);
-        long releasedByB = ((Number) redis.eval(RELEASE_LOCK, List.of(lock), List.of("B"))).longValue();
-        return Map.of("bAcquiredAfterExpiry", bAcquired, "staleOwnerDeleted", releasedByA,
-                "holderAfterStaleRelease", String.valueOf(holder), "ownerDeleted", releasedByB,
-                "correct", bAcquired && releasedByA == 0 && "B".equals(holder) && releasedByB == 1);
+        long releasedByB =
+                ((Number) redis.eval(RELEASE_LOCK, List.of(lock), List.of("B"))).longValue();
+        return Map.of(
+                "bAcquiredAfterExpiry",
+                bAcquired,
+                "staleOwnerDeleted",
+                releasedByA,
+                "holderAfterStaleRelease",
+                String.valueOf(holder),
+                "ownerDeleted",
+                releasedByB,
+                "correct",
+                bAcquired && releasedByA == 0 && "B".equals(holder) && releasedByB == 1);
     }
 }

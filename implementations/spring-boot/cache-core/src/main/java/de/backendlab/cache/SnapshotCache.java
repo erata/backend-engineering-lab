@@ -7,8 +7,8 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Writers are serialized. Readers capture one immutable map reference and do
- * not hold the writer monitor while reading. Each nonempty batch copies the map.
+ * Writers are serialized. Readers capture one immutable map reference and do not hold the writer
+ * monitor while reading. Each nonempty batch copies the map.
  */
 public final class SnapshotCache implements ProductCache {
     private final AtomicReference<Map<Long, Product>> data = new AtomicReference<>(Map.of());
