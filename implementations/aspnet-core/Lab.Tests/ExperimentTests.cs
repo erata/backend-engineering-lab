@@ -7,20 +7,20 @@ public class ExperimentTests
     [InlineData("atomic")]
     public void StockInvariant(string mode)
     {
-        var x = JsonSerializer.SerializeToElement(Lab.Reserve(mode, 100, 200));
-        Assert.True(x.GetProperty("correct").GetBoolean());
+        var result = JsonSerializer.SerializeToElement(Lab.Reserve(mode, 100, 200));
+        Assert.True(result.GetProperty("correct").GetBoolean());
     }
     [Fact]
     public void SameChecksum()
     {
-        var a = JsonSerializer.SerializeToElement(Lab.Cpu(10000, 100, 1));
-        var b = JsonSerializer.SerializeToElement(Lab.Cpu(10000, 100, 4));
-        Assert.Equal(a.GetProperty("checksum").GetString(), b.GetProperty("checksum").GetString());
+        var sequentialResult = JsonSerializer.SerializeToElement(Lab.Cpu(10000, 100, 1));
+        var parallelResult = JsonSerializer.SerializeToElement(Lab.Cpu(10000, 100, 4));
+        Assert.Equal(sequentialResult.GetProperty("checksum").GetString(), parallelResult.GetProperty("checksum").GetString());
     }
     [Fact]
     public async Task SingleFlight()
     {
-        var x = JsonSerializer.SerializeToElement(await Lab.Stampede(true, 32));
-        Assert.Equal(1, x.GetProperty("loads").GetInt32());
+        var result = JsonSerializer.SerializeToElement(await Lab.Stampede(true, 32));
+        Assert.Equal(1, result.GetProperty("loads").GetInt32());
     }
 }

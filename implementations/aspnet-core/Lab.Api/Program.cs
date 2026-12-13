@@ -19,24 +19,36 @@ builder.Services.AddSingleton<SharedData>();
 // (ValidateScopes=true) this throws "Cannot resolve scoped service from root provider", in Production it silently
 // creates one RequestContext that lives forever (captive dependency).
 builder.Services.AddScoped<RequestContext>();
-builder.Services.AddSingleton<CaptiveHolder>(sp => new CaptiveHolder(sp.GetRequiredService<RequestContext>()));
+builder.Services.AddSingleton<CaptiveHolder>(serviceProvider => new CaptiveHolder(serviceProvider.GetRequiredService<RequestContext>()));
 builder.Services.AddSingleton<RedisLab>();
 builder.Services.AddSingleton<SingletonUserHolder>();
 builder.Services.AddScoped<RequestUserHolder>();
 builder.Services.AddTransient<OwnedResource>();
-if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT"))) builder.Services.AddOpenTelemetry().ConfigureResource(r => r.AddService("backendlab-dotnet")).WithTracing(t => t.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddOtlpExporter()).WithMetrics(m => m.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddOtlpExporter());
+if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT")))
+{
+    builder.Services.AddOpenTelemetry()
+        .ConfigureResource(resource => resource.AddService("backendlab-dotnet"))
+        .WithTracing(tracing => tracing
+            .AddAspNetCoreInstrumentation()
+            .AddHttpClientInstrumentation()
+            .AddOtlpExporter())
+        .WithMetrics(metrics => metrics
+            .AddAspNetCoreInstrumentation()
+            .AddHttpClientInstrumentation()
+            .AddOtlpExporter());
+}
 var app = builder.Build();
 var catalog = app.Services.GetRequiredService<Catalog>();
 await catalog.Initialize();
 if (Environment.GetEnvironmentVariable("LAB_ENABLED") == "true") await PriceService.EnsureSchema();
 app.MapGet("/api/products", (int? page, int? size, string? search) =>
 {
-    int p = page ?? 1, s = size ?? 10;
-    if (p < 1 || s < 1 || s > 100) return Results.BadRequest();
-    var all = catalog.Read().Where(x => x.Name.Contains(search ?? "", StringComparison.OrdinalIgnoreCase)).OrderBy(x => x.Id).ToArray();
-    return Results.Ok(new { page = p, size = s, total = all.Length, items = all.Skip((int)Math.Min((long)(p - 1) * s, all.Length)).Take(s) });
+    int pageNumber = page ?? 1, pageSize = size ?? 10;
+    if (pageNumber < 1 || pageSize < 1 || pageSize > 100) return Results.BadRequest();
+    var matches = catalog.Read().Where(product => product.Name.Contains(search ?? "", StringComparison.OrdinalIgnoreCase)).OrderBy(product => product.Id).ToArray();
+    return Results.Ok(new { page = pageNumber, size = pageSize, total = matches.Length, items = matches.Skip((int)Math.Min((long)(pageNumber - 1) * pageSize, matches.Length)).Take(pageSize) });
 });
-app.MapGet("/api/products/{id:long}", (long id) => catalog.Get(id) is Product p ? Results.Ok(p) : Results.NotFound());
+app.MapGet("/api/products/{id:long}", (long id) => catalog.Get(id) is Product product ? Results.Ok(product) : Results.NotFound());
 app.MapPost("/api/products", async (NameRequest req) =>
 {
     if (!Valid(req)) return Results.BadRequest();
@@ -65,11 +77,18 @@ if (Environment.GetEnvironmentVariable("LAB_ENABLED") == "true")
         client.Timeout = TimeSpan.FromSeconds(5);
         var url = Environment.GetEnvironmentVariable("LAB_MOCK_URL") ?? "http://localhost:8090";
         var paths = new[] { "product", "inventory", "pricing" };
-        if (mode == "concurrent") return await Task.WhenAll(paths.Select(p => client.GetStringAsync(url + "/" + p, ct)));
+        if (mode == "concurrent") return await Task.WhenAll(paths.Select(path => client.GetStringAsync(url + "/" + path, ct)));
         var result = new List<string>();
-        foreach (var p in paths)
+        foreach (var path in paths)
         {
-            if (mode == "blocking" || mode == "sync-over-async") result.Add(client.GetStringAsync(url + "/" + p, ct).GetAwaiter().GetResult()); else result.Add(await client.GetStringAsync(url + "/" + p, ct));
+            if (mode == "blocking" || mode == "sync-over-async")
+            {
+                result.Add(client.GetStringAsync(url + "/" + path, ct).GetAwaiter().GetResult());
+            }
+            else
+            {
+                result.Add(await client.GetStringAsync(url + "/" + path, ct));
+            }
         }
         return result.ToArray();
     });
@@ -79,16 +98,16 @@ if (Environment.GetEnvironmentVariable("LAB_ENABLED") == "true")
     app.MapGet("/lab/resources/pool", async (int? requests, int? permits) => await Lab.Pool(requests ?? 32, permits ?? 5));
     app.MapPost("/lab/events/price-change", async (PriceService prices, long? id, long? cents, string? mode, bool? rollback, bool? failAudit) =>
     {
-        var m = mode ?? "event";
-        if ((id ?? 1) < 1 || (cents ?? 100) < 0 || m is not ("direct" or "event")) return Results.BadRequest(new { error = "mode direct|event" });
+        var priceMode = mode ?? "event";
+        if ((id ?? 1) < 1 || (cents ?? 100) < 0 || priceMode is not ("direct" or "event")) return Results.BadRequest(new { error = "mode direct|event" });
         try
         {
-            await prices.Change(id ?? 1, cents ?? 100, m, rollback == true, failAudit == true);
-            return Results.Ok(new { id = id ?? 1, cents = cents ?? 100, mode = m });
+            await prices.Change(id ?? 1, cents ?? 100, priceMode, rollback == true, failAudit == true);
+            return Results.Ok(new { id = id ?? 1, cents = cents ?? 100, mode = priceMode });
         }
-        catch (RolledBackException e)
+        catch (RolledBackException exception)
         {
-            return Results.Problem(e.Message, statusCode: 500);
+            return Results.Problem(exception.Message, statusCode: 500);
         }
     });
     app.MapGet("/lab/events/state", async (PriceService prices, long? id) => Results.Ok(await prices.State(id ?? 1)));
@@ -109,14 +128,14 @@ if (Environment.GetEnvironmentVariable("LAB_ENABLED") == "true")
     {
         int count = n ?? 100;
         if (count is < 1 or > 10000) return Results.BadRequest(new { error = "n 1..10000" });
-        long c0 = Interlocked.Read(ref OwnedResource.Created), d0 = Interlocked.Read(ref OwnedResource.Disposed);
+        long createdBefore = Interlocked.Read(ref OwnedResource.Created), disposedBefore = Interlocked.Read(ref OwnedResource.Disposed);
         switch (mode ?? "root")
         {
             case "root":
-                for (int i = 0; i < count; i++) app.Services.GetRequiredService<OwnedResource>();
+                for (int iteration = 0; iteration < count; iteration++) app.Services.GetRequiredService<OwnedResource>();
                 break;
             case "scope":
-                for (int i = 0; i < count; i++)
+                for (int iteration = 0; iteration < count; iteration++)
                 {
                     using var scope = app.Services.CreateScope();
                     scope.ServiceProvider.GetRequiredService<OwnedResource>();
@@ -124,47 +143,47 @@ if (Environment.GetEnvironmentVariable("LAB_ENABLED") == "true")
                 break;
             default: return Results.BadRequest(new { error = "mode root|scope" });
         }
-        return Results.Ok(new { mode = mode ?? "root", created = Interlocked.Read(ref OwnedResource.Created) - c0, disposed = Interlocked.Read(ref OwnedResource.Disposed) - d0 });
+        return Results.Ok(new { mode = mode ?? "root", created = Interlocked.Read(ref OwnedResource.Created) - createdBefore, disposed = Interlocked.Read(ref OwnedResource.Disposed) - disposedBefore });
     });
     app.MapGet("/lab/resources/db", async (int? pool, int? ms) =>
     {
-        int p = pool ?? 5, d = ms ?? 30;
-        if (p is not (5 or 20) || d is < 1 or > 1000) return Results.BadRequest(new { error = "pool 5|20, ms 1..1000" });
-        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int poolSize = pool ?? 5, sleepMillis = ms ?? 30;
+        if (poolSize is not (5 or 20) || sleepMillis is < 1 or > 1000) return Results.BadRequest(new { error = "pool 5|20, ms 1..1000" });
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            await using var c = new MySqlConnection(Pools.For(p));
-            await c.OpenAsync();
-            var waitMs = sw.Elapsed.TotalMilliseconds;
-            await using var cmd = c.CreateCommand();
-            cmd.CommandText = "SELECT SLEEP(@s)";
-            cmd.Parameters.AddWithValue("@s", d / 1000.0);
-            await cmd.ExecuteScalarAsync();
-            return Results.Ok(new { pool = p, waitMs });
+            await using var connection = new MySqlConnection(Pools.For(poolSize));
+            await connection.OpenAsync();
+            var waitMs = stopwatch.Elapsed.TotalMilliseconds;
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SELECT SLEEP(@s)";
+            command.Parameters.AddWithValue("@s", sleepMillis / 1000.0);
+            await command.ExecuteScalarAsync();
+            return Results.Ok(new { pool = poolSize, waitMs });
         }
-        catch (MySqlException e)
+        catch (MySqlException exception)
         {
-            return Results.Json(new { pool = p, error = e.Message }, statusCode: 503);
+            return Results.Json(new { pool = poolSize, error = exception.Message }, statusCode: 503);
         }
     });
     app.MapGet("/lab/redis/product/{id:long}", (long id, string? mode, RedisLab redis) => redis.Product(id, mode ?? "distributed"));
     app.MapPost("/lab/redis/invalidate", async (long? id, RedisLab redis) => Results.Ok(new { invalidated = await redis.Db.KeyDeleteAsync($"lab:product:{id ?? 42}") }));
     app.MapPost("/lab/redis/reset", async (long? id, RedisLab redis) =>
     {
-        long i = id ?? 42;
-        await redis.Db.KeyDeleteAsync(new RedisKey[] { $"lab:product:{i}", $"lab:loads:{i}", $"lab:lock:{i}" });
-        return Results.Ok(new { reset = i });
+        long productId = id ?? 42;
+        await redis.Db.KeyDeleteAsync(new RedisKey[] { $"lab:product:{productId}", $"lab:loads:{productId}", $"lab:lock:{productId}" });
+        return Results.Ok(new { reset = productId });
     });
     app.MapPost("/lab/redis/lock-check", async (long? id, RedisLab redis) => Results.Ok(await redis.LockCheck(id ?? 42)));
     app.MapGet("/lab/redis/loads", async (long? id, RedisLab redis) =>
     {
-        long i = id ?? 42;
-        var v = await redis.Db.StringGetAsync($"lab:loads:{i}");
-        return Results.Ok(new { id = i, loads = v.IsNull ? 0 : (long)v, fallbacks = Interlocked.Read(ref RedisLab.Fallbacks), client = "StackExchange.Redis", heartbeatMs = RedisLab.HeartbeatMs });
+        long productId = id ?? 42;
+        var loadCount = await redis.Db.StringGetAsync($"lab:loads:{productId}");
+        return Results.Ok(new { id = productId, loads = loadCount.IsNull ? 0 : (long)loadCount, fallbacks = Interlocked.Read(ref RedisLab.Fallbacks), client = "StackExchange.Redis", heartbeatMs = RedisLab.HeartbeatMs });
     });
 }
 app.Run();
-static bool Valid(NameRequest? req) => req?.Name is { Length: > 0 and <= 255 } n && !string.IsNullOrWhiteSpace(n);
+static bool Valid(NameRequest? request) => request?.Name is { Length: > 0 and <= 255 } name && !string.IsNullOrWhiteSpace(name);
 public sealed record NameRequest(string Name);
 // ---- Lab 06: DI lifetimes ----------------------------------------------------------------------------------
 public sealed class RequestContext
@@ -200,8 +219,8 @@ public sealed class RequestUserHolder : IUserHolder
 // ---- Lab 08: two real MySqlConnector pools (5 / 20), 1 s wait for a free connection --------------------------
 public static class Pools
 {
-    static readonly string Cs = Environment.GetEnvironmentVariable("DB_CONNECTION") ?? "Server=localhost;Database=backendlab;User ID=lab;Password=local-lab-password";
-    public static string For(int size) => $"{Cs};Minimum Pool Size={size};Maximum Pool Size={size};Connection Timeout=1;Application Name=lab-pool-{size}";
+    static readonly string ConnectionString = Environment.GetEnvironmentVariable("DB_CONNECTION") ?? "Server=localhost;Database=backendlab;User ID=lab;Password=local-lab-password";
+    public static string For(int size) => $"{ConnectionString};Minimum Pool Size={size};Maximum Pool Size={size};Connection Timeout=1;Application Name=lab-pool-{size}";
 }
 
 // ---- Lab 08: Redis shared cache with StackExchange.Redis -----------------------------------------------------
@@ -223,17 +242,17 @@ public sealed class RedisLab
         await Db.KeyDeleteAsync(lockKey);
         await Db.StringSetAsync(lockKey, "A", TimeSpan.FromMilliseconds(200), When.NotExists);
         await Task.Delay(300);
-        bool bAcquired = await Db.StringSetAsync(lockKey, "B", Lease, When.NotExists);
+        bool secondOwnerAcquired = await Db.StringSetAsync(lockKey, "B", Lease, When.NotExists);
         long releasedByA = (long)await Db.ScriptEvaluateAsync(ReleaseLock, new[] { lockKey }, new RedisValue[] { "A" });
         string? holder = await Db.StringGetAsync(lockKey);
         long releasedByB = (long)await Db.ScriptEvaluateAsync(ReleaseLock, new[] { lockKey }, new RedisValue[] { "B" });
-        return new { bAcquiredAfterExpiry = bAcquired, staleOwnerDeleted = releasedByA, holderAfterStaleRelease = holder ?? "null", ownerDeleted = releasedByB, correct = bAcquired && releasedByA == 0 && holder == "B" && releasedByB == 1 };
+        return new { bAcquiredAfterExpiry = secondOwnerAcquired, staleOwnerDeleted = releasedByA, holderAfterStaleRelease = holder ?? "null", ownerDeleted = releasedByB, correct = secondOwnerAcquired && releasedByA == 0 && holder == "B" && releasedByB == 1 };
     }
-    static readonly string Cs = Environment.GetEnvironmentVariable("DB_CONNECTION") ?? "Server=localhost;Database=backendlab;User ID=lab;Password=local-lab-password";
+    static readonly string ConnectionString = Environment.GetEnvironmentVariable("DB_CONNECTION") ?? "Server=localhost;Database=backendlab;User ID=lab;Password=local-lab-password";
     static readonly TimeSpan Ttl = TimeSpan.FromSeconds(30), Lease = TimeSpan.FromSeconds(3);
     // REDIS_HEARTBEAT_MS (Lab 08 experiment): the client evaluates command timeouts on its heartbeat (default 1000 ms).
-    public static readonly int HeartbeatMs = int.TryParse(Environment.GetEnvironmentVariable("REDIS_HEARTBEAT_MS"), out var hb) ? hb : 1000;
-    readonly Lazy<ConnectionMultiplexer> mux = new(() => ConnectionMultiplexer.Connect(new ConfigurationOptions
+    public static readonly int HeartbeatMs = int.TryParse(Environment.GetEnvironmentVariable("REDIS_HEARTBEAT_MS"), out var heartbeatMillis) ? heartbeatMillis : 1000;
+    readonly Lazy<ConnectionMultiplexer> multiplexer = new(() => ConnectionMultiplexer.Connect(new ConfigurationOptions
     {
         EndPoints = { { Environment.GetEnvironmentVariable("REDIS_HOST") ?? "localhost", 6379 } },
         AbortOnConnectFail = false,
@@ -244,11 +263,11 @@ public sealed class RedisLab
     }));
     readonly ConcurrentDictionary<string, Task<string>> inflight = new();
     readonly string instance = Environment.MachineName;
-    public IDatabase Db => mux.Value.GetDatabase();
+    public IDatabase Db => multiplexer.Value.GetDatabase();
     public async Task<IResult> Product(long id, string mode)
     {
         if (mode is not ("none" or "local" or "distributed")) return Results.BadRequest(new { error = "mode none|local|distributed" });
-        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         string key = $"lab:product:{id}";
         try
         {
@@ -259,24 +278,24 @@ public sealed class RedisLab
                 source = "loaded-or-waited";
                 value = mode switch { "none" => await Load(id, key), "local" => await Local(id, key), _ => await Distributed(id, key) };
             }
-            return Results.Ok(new { value, source, instance, ms = sw.Elapsed.TotalMilliseconds });
+            return Results.Ok(new { value, source, instance, ms = stopwatch.Elapsed.TotalMilliseconds });
         }
-        catch (Exception e) when (e is RedisException or TimeoutException)
+        catch (Exception exception) when (exception is RedisException or TimeoutException)
         {
             // Fail open, as in the other ports: serve from MySQL without caching.
             Interlocked.Increment(ref Fallbacks);
-            return Results.Ok(new { value = Json(id, await Name(id)), source = "db-fallback", instance, ms = sw.Elapsed.TotalMilliseconds, error = e.GetType().Name });
+            return Results.Ok(new { value = Json(id, await Name(id)), source = "db-fallback", instance, ms = stopwatch.Elapsed.TotalMilliseconds, error = exception.GetType().Name });
         }
     }
     static string Json(long id, string name) => System.Text.Json.JsonSerializer.Serialize(new { id, name });
     static async Task<string> Name(long id)
     {
-        await using var c = new MySqlConnection(Cs);
-        await c.OpenAsync();
-        await using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT name FROM products WHERE id=@id";
-        cmd.Parameters.AddWithValue("@id", id);
-        return (string)(await cmd.ExecuteScalarAsync())!;
+        await using var connection = new MySqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT name FROM products WHERE id=@id";
+        command.Parameters.AddWithValue("@id", id);
+        return (string)(await command.ExecuteScalarAsync())!;
     }
     async Task<string> Load(long id, string key)
     {
@@ -288,25 +307,25 @@ public sealed class RedisLab
     }
     async Task<string> Local(long id, string key)
     {
-        var mine = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var leader = inflight.GetOrAdd(key, mine.Task);
-        if (leader != mine.Task) return await leader;
+        var ownLoad = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var leader = inflight.GetOrAdd(key, ownLoad.Task);
+        if (leader != ownLoad.Task) return await leader;
         try
         {
-            string? v = await Db.StringGetAsync(key);
-            v ??= await Load(id, key);
-            mine.SetResult(v);
-            return v;
+            string? cachedValue = await Db.StringGetAsync(key);
+            cachedValue ??= await Load(id, key);
+            ownLoad.SetResult(cachedValue);
+            return cachedValue;
         }
-        catch (Exception e)
+        catch (Exception exception)
         {
-            mine.SetException(e);
-            _ = mine.Task.Exception;
+            ownLoad.SetException(exception);
+            _ = ownLoad.Task.Exception;
             throw;
         }
         finally
         {
-            inflight.TryRemove(new KeyValuePair<string, Task<string>>(key, mine.Task));
+            inflight.TryRemove(new KeyValuePair<string, Task<string>>(key, ownLoad.Task));
         }
     }
     async Task<string> Distributed(long id, string key)
@@ -320,8 +339,8 @@ public sealed class RedisLab
             {
                 try
                 {
-                    string? v = await Db.StringGetAsync(key);
-                    return v ?? await Load(id, key);
+                    string? cachedValue = await Db.StringGetAsync(key);
+                    return cachedValue ?? await Load(id, key);
                 }
                 finally
                 {
@@ -329,8 +348,8 @@ public sealed class RedisLab
                 }
             }
             await Task.Delay(10);
-            string? w = await Db.StringGetAsync(key);
-            if (w is not null) return w;
+            string? valueAfterWait = await Db.StringGetAsync(key);
+            if (valueAfterWait is not null) return valueAfterWait;
         }
         throw new InvalidOperationException("lock not acquired within lease");
     }
@@ -342,115 +361,115 @@ public sealed class RedisLab
 //         OutboxDispatcher turns outbox rows into audit rows in a second transaction (at-least-once, here exactly-once
 //         because the outbox row is deleted in the same transaction as the audit insert).
 // rollback=true: the transaction is rolled back after the update -> neither price, audit nor outbox row persists.
-public sealed class RolledBackException(string m) : Exception(m);
+public sealed class RolledBackException(string message) : Exception(message);
 public sealed class OutboxSignal
 {
     public readonly SemaphoreSlim Ready = new(0);
 }
 public sealed class PriceService(OutboxSignal signal)
 {
-    static readonly string Cs = Environment.GetEnvironmentVariable("DB_CONNECTION") ?? "Server=localhost;Database=backendlab;User ID=lab;Password=local-lab-password";
+    static readonly string ConnectionString = Environment.GetEnvironmentVariable("DB_CONNECTION") ?? "Server=localhost;Database=backendlab;User ID=lab;Password=local-lab-password";
     public static async Task EnsureSchema()
     {
-        await using var c = new MySqlConnection(Cs);
-        await c.OpenAsync();
-        await using var cmd = c.CreateCommand();
-        cmd.CommandText = "CREATE TABLE IF NOT EXISTS lab_prices(product_id BIGINT PRIMARY KEY,cents BIGINT NOT NULL);CREATE TABLE IF NOT EXISTS lab_price_audit(id BIGINT AUTO_INCREMENT PRIMARY KEY,product_id BIGINT NOT NULL,cents BIGINT NOT NULL);CREATE TABLE IF NOT EXISTS lab_outbox(id BIGINT AUTO_INCREMENT PRIMARY KEY,product_id BIGINT NOT NULL,cents BIGINT NOT NULL,created DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6))";
-        await cmd.ExecuteNonQueryAsync();
+        await using var connection = new MySqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "CREATE TABLE IF NOT EXISTS lab_prices(product_id BIGINT PRIMARY KEY,cents BIGINT NOT NULL);CREATE TABLE IF NOT EXISTS lab_price_audit(id BIGINT AUTO_INCREMENT PRIMARY KEY,product_id BIGINT NOT NULL,cents BIGINT NOT NULL);CREATE TABLE IF NOT EXISTS lab_outbox(id BIGINT AUTO_INCREMENT PRIMARY KEY,product_id BIGINT NOT NULL,cents BIGINT NOT NULL,created DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6))";
+        await command.ExecuteNonQueryAsync();
         // fail_remaining simulates a failing handler: the dispatcher leaves the row in the outbox and retries it on the next poll.
-        cmd.CommandText = "ALTER TABLE lab_outbox ADD COLUMN fail_remaining INT NOT NULL DEFAULT 0";
+        command.CommandText = "ALTER TABLE lab_outbox ADD COLUMN fail_remaining INT NOT NULL DEFAULT 0";
         try
         {
-            await cmd.ExecuteNonQueryAsync();
+            await command.ExecuteNonQueryAsync();
         }
-        catch (MySqlException e) when (e.Number == 1060) {/* column exists */}
+        catch (MySqlException exception) when (exception.Number == 1060) {/* column exists */}
     }
     public async Task Change(long id, long cents, string mode, bool rollback, bool failAudit = false)
     {
-        await using var c = new MySqlConnection(Cs);
-        await c.OpenAsync();
-        await using var tx = await c.BeginTransactionAsync();
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "INSERT INTO lab_prices(product_id,cents) VALUES(@id,@c) ON DUPLICATE KEY UPDATE cents=VALUES(cents)";
-        cmd.Parameters.AddWithValue("@id", id);
-        cmd.Parameters.AddWithValue("@c", cents);
-        await cmd.ExecuteNonQueryAsync();
+        await using var connection = new MySqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "INSERT INTO lab_prices(product_id,cents) VALUES(@id,@c) ON DUPLICATE KEY UPDATE cents=VALUES(cents)";
+        command.Parameters.AddWithValue("@id", id);
+        command.Parameters.AddWithValue("@c", cents);
+        await command.ExecuteNonQueryAsync();
         if (mode == "direct" && failAudit)
         {
-            await tx.RollbackAsync();
+            await transaction.RollbackAsync();
             throw new RolledBackException("audit failed inside the transaction: price change rolled back");
         }
-        cmd.CommandText = mode == "direct" ? "INSERT INTO lab_price_audit(product_id,cents) VALUES(@id,@c)" : "INSERT INTO lab_outbox(product_id,cents,fail_remaining) VALUES(@id,@c,@f)";
-        cmd.Parameters.AddWithValue("@f", failAudit ? 2 : 0);
-        await cmd.ExecuteNonQueryAsync();
+        command.CommandText = mode == "direct" ? "INSERT INTO lab_price_audit(product_id,cents) VALUES(@id,@c)" : "INSERT INTO lab_outbox(product_id,cents,fail_remaining) VALUES(@id,@c,@f)";
+        command.Parameters.AddWithValue("@f", failAudit ? 2 : 0);
+        await command.ExecuteNonQueryAsync();
         if (rollback)
         {
-            await tx.RollbackAsync();
+            await transaction.RollbackAsync();
             throw new RolledBackException("intentional rollback: price, audit and outbox row discarded");
         }
-        await tx.CommitAsync();
+        await transaction.CommitAsync();
         if (mode == "event") signal.Ready.Release();
     }
     public async Task<object> State(long id)
     {
-        await using var c = new MySqlConnection(Cs);
-        await c.OpenAsync();
-        await using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT (SELECT COUNT(*) FROM lab_price_audit WHERE product_id=@id),(SELECT COALESCE(MAX(cents),-1) FROM lab_prices WHERE product_id=@id),(SELECT COUNT(*) FROM lab_outbox WHERE product_id=@id)";
-        cmd.Parameters.AddWithValue("@id", id);
-        await using var r = await cmd.ExecuteReaderAsync();
-        await r.ReadAsync();
-        return new { id, auditCount = r.GetInt64(0), cents = r.GetInt64(1), outboxPending = r.GetInt64(2) };
+        await using var connection = new MySqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT (SELECT COUNT(*) FROM lab_price_audit WHERE product_id=@id),(SELECT COALESCE(MAX(cents),-1) FROM lab_prices WHERE product_id=@id),(SELECT COUNT(*) FROM lab_outbox WHERE product_id=@id)";
+        command.Parameters.AddWithValue("@id", id);
+        await using var reader = await command.ExecuteReaderAsync();
+        await reader.ReadAsync();
+        return new { id, auditCount = reader.GetInt64(0), cents = reader.GetInt64(1), outboxPending = reader.GetInt64(2) };
     }
     public static async Task<int> DispatchBatch()
     {
-        await using var c = new MySqlConnection(Cs);
-        await c.OpenAsync();
-        await using var tx = await c.BeginTransactionAsync();
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "SELECT id,product_id,cents,fail_remaining FROM lab_outbox ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED";
-        var all = new List<(long Id, long P, long C, int F)>();
-        await using (var r = await cmd.ExecuteReaderAsync())
+        await using var connection = new MySqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "SELECT id,product_id,cents,fail_remaining FROM lab_outbox ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED";
+        var outboxRows = new List<(long Id, long ProductId, long Cents, int FailRemaining)>();
+        await using (var reader = await command.ExecuteReaderAsync())
         {
-            while (await r.ReadAsync()) all.Add((r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetInt32(3)));
+            while (await reader.ReadAsync()) outboxRows.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt32(3)));
         }
-        var failing = all.Where(x => x.F > 0).ToList();
-        var rows = all.Where(x => x.F == 0).ToList();
+        var failing = outboxRows.Where(row => row.FailRemaining > 0).ToList();
+        var rows = outboxRows.Where(row => row.FailRemaining == 0).ToList();
         if (failing.Count > 0)
         {
-            cmd.CommandText = "UPDATE lab_outbox SET fail_remaining=fail_remaining-1 WHERE id IN (" + string.Join(",", failing.Select(x => x.Id)) + ")";
-            await cmd.ExecuteNonQueryAsync();
+            command.CommandText = "UPDATE lab_outbox SET fail_remaining=fail_remaining-1 WHERE id IN (" + string.Join(",", failing.Select(row => row.Id)) + ")";
+            await command.ExecuteNonQueryAsync();
         }
         if (rows.Count == 0)
         {
-            await tx.CommitAsync();
+            await transaction.CommitAsync();
             return 0;
         }   // failing rows stay and are retried on the next poll
-        cmd.CommandText = "INSERT INTO lab_price_audit(product_id,cents) VALUES " + string.Join(",", rows.Select(x => $"({x.P},{x.C})"));
-        await cmd.ExecuteNonQueryAsync();
-        cmd.CommandText = "DELETE FROM lab_outbox WHERE id IN (" + string.Join(",", rows.Select(x => x.Id)) + ")";
-        await cmd.ExecuteNonQueryAsync();
-        await tx.CommitAsync();
+        command.CommandText = "INSERT INTO lab_price_audit(product_id,cents) VALUES " + string.Join(",", rows.Select(row => $"({row.ProductId},{row.Cents})"));
+        await command.ExecuteNonQueryAsync();
+        command.CommandText = "DELETE FROM lab_outbox WHERE id IN (" + string.Join(",", rows.Select(row => row.Id)) + ")";
+        await command.ExecuteNonQueryAsync();
+        await transaction.CommitAsync();
         return rows.Count;
     }
 }
 public sealed class OutboxDispatcher(OutboxSignal signal, ILogger<OutboxDispatcher> log) : BackgroundService
 {
-    protected override async Task ExecuteAsync(CancellationToken ct)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (Environment.GetEnvironmentVariable("LAB_ENABLED") != "true") return;
-        while (!ct.IsCancellationRequested)
+        while (!stoppingToken.IsCancellationRequested)
         {
-            await signal.Ready.WaitAsync(TimeSpan.FromSeconds(1), ct);   // wake on commit, or poll every second (crash recovery)
+            await signal.Ready.WaitAsync(TimeSpan.FromSeconds(1), stoppingToken);   // wake on commit, or poll every second (crash recovery)
             try
             {
                 while (await PriceService.DispatchBatch() > 0) { }
             }
-            catch (Exception e)
+            catch (Exception exception)
             {
-                log.LogError(e, "outbox dispatch failed");
+                log.LogError(exception, "outbox dispatch failed");
             }
         }
     }
@@ -459,7 +478,7 @@ public sealed class OutboxDispatcher(OutboxSignal signal, ILogger<OutboxDispatch
 public sealed record Product(long Id, string Name, DateTime? LastUpdatedTime);
 public sealed class Catalog
 {
-    private readonly string cs = Environment.GetEnvironmentVariable("DB_CONNECTION") ?? "Server=localhost;Database=backendlab;User ID=lab;Password=local-lab-password";
+    private readonly string connectionString = Environment.GetEnvironmentVariable("DB_CONNECTION") ?? "Server=localhost;Database=backendlab;User ID=lab;Password=local-lab-password";
     public string Sync { get; } = Environment.GetEnvironmentVariable("LAB_SYNC_STRATEGY") ?? "journal";
     private bool initialized;
     private long markId;
@@ -490,68 +509,68 @@ public sealed class Catalog
     }
     public async Task<long> Create(string name)
     {
-        await using var c = new MySqlConnection(cs);
-        await c.OpenAsync();
-        await using var cmd = c.CreateCommand();
-        cmd.CommandText = "INSERT INTO products(name,last_updated_time) VALUES(@name,NULL)";
-        cmd.Parameters.AddWithValue("@name", name);
-        await cmd.ExecuteNonQueryAsync();
-        return cmd.LastInsertedId;
+        await using var connection = new MySqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "INSERT INTO products(name,last_updated_time) VALUES(@name,NULL)";
+        command.Parameters.AddWithValue("@name", name);
+        await command.ExecuteNonQueryAsync();
+        return command.LastInsertedId;
     }
     public async Task<bool> Rename(long id, string name)
     {
-        await using var c = new MySqlConnection(cs);
-        await c.OpenAsync();
-        await using var cmd = c.CreateCommand();
-        cmd.CommandText = "UPDATE products SET name=@name,last_updated_time=UTC_TIMESTAMP(6) WHERE id=@id";
-        cmd.Parameters.AddWithValue("@name", name);
-        cmd.Parameters.AddWithValue("@id", id);
-        return await cmd.ExecuteNonQueryAsync() > 0;
+        await using var connection = new MySqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE products SET name=@name,last_updated_time=UTC_TIMESTAMP(6) WHERE id=@id";
+        command.Parameters.AddWithValue("@name", name);
+        command.Parameters.AddWithValue("@id", id);
+        return await command.ExecuteNonQueryAsync() > 0;
     }
     public async Task<bool> Delete(long id)
     {
-        await using var c = new MySqlConnection(cs);
-        await c.OpenAsync();
-        await using var cmd = c.CreateCommand();
-        cmd.CommandText = "DELETE FROM products WHERE id=@id";
-        cmd.Parameters.AddWithValue("@id", id);
-        return await cmd.ExecuteNonQueryAsync() > 0;
+        await using var connection = new MySqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "DELETE FROM products WHERE id=@id";
+        command.Parameters.AddWithValue("@id", id);
+        return await command.ExecuteNonQueryAsync() > 0;
     }
     public async Task Initialize()
     {
         if ((mode == "unsafe" || Sync == "watermark") && Environment.GetEnvironmentVariable("LAB_ENABLED") != "true") throw new InvalidOperationException("lab required");
-        await using var c = new MySqlConnection(cs);
-        await c.OpenAsync();
-        await using var cmd = c.CreateCommand();
-        cmd.CommandText = "CREATE TABLE IF NOT EXISTS products(id BIGINT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(255) NOT NULL,last_updated_time DATETIME(6) NULL)";
-        await cmd.ExecuteNonQueryAsync();
-        cmd.CommandText = "SELECT COUNT(*) FROM products";
-        if (Convert.ToInt64(await cmd.ExecuteScalarAsync()) == 0)
+        await using var connection = new MySqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "CREATE TABLE IF NOT EXISTS products(id BIGINT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(255) NOT NULL,last_updated_time DATETIME(6) NULL)";
+        await command.ExecuteNonQueryAsync();
+        command.CommandText = "SELECT COUNT(*) FROM products";
+        if (Convert.ToInt64(await command.ExecuteScalarAsync()) == 0)
         {
-            await using var tx = await c.BeginTransactionAsync();
-            cmd.Transaction = tx;
-            for (int i = 1; i <= 100000; i += 1000)
+            await using var transaction = await connection.BeginTransactionAsync();
+            command.Transaction = transaction;
+            for (int firstId = 1; firstId <= 100000; firstId += 1000)
             {
-                cmd.CommandText = "INSERT INTO products(id,name) VALUES " + string.Join(",", Enumerable.Range(i, 1000).Select(n => $"({n},'Product {n}')"));
-                await cmd.ExecuteNonQueryAsync();
+                command.CommandText = "INSERT INTO products(id,name) VALUES " + string.Join(",", Enumerable.Range(firstId, 1000).Select(productId => $"({productId},'Product {productId}')"));
+                await command.ExecuteNonQueryAsync();
             }
-            await tx.CommitAsync();
+            await transaction.CommitAsync();
         }
         await Refresh();
     }
-    private async Task<List<Product>> Rows(MySqlCommand cmd)
+    private async Task<List<Product>> Rows(MySqlCommand command)
     {
         var result = new List<Product>();
-        await using var reader = await cmd.ExecuteReaderAsync();
+        await using var reader = await command.ExecuteReaderAsync();
         while (await reader.ReadAsync()) result.Add(new(reader.GetInt64(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetDateTime(2)));
         return result;
     }
     private void Advance(IEnumerable<Product> rows)
     {
-        foreach (var p in rows)
+        foreach (var product in rows)
         {
-            markId = Math.Max(markId, p.Id);
-            if (p.LastUpdatedTime is DateTime t && t > markTime) markTime = t;
+            markId = Math.Max(markId, product.Id);
+            if (product.LastUpdatedTime is DateTime updatedTime && updatedTime > markTime) markTime = updatedTime;
         }
     }
     private void Apply(List<Product> upserts, HashSet<long> deletes, bool replace)
@@ -568,68 +587,79 @@ public sealed class Catalog
                 library.Remove(id);
                 keys.TryRemove(id, out _);
             }
-            foreach (var p in upserts)
+            foreach (var product in upserts)
             {
-                library.Set(p.Id, p);
-                keys[p.Id] = 0;
+                library.Set(product.Id, product);
+                keys[product.Id] = 0;
             }
             return;
         }
         if (mode == "snapshot")
         {
-            var b = replace ? ImmutableDictionary.CreateBuilder<long, Product>() : Volatile.Read(ref snapshot).ToBuilder();
-            foreach (long id in deletes) b.Remove(id);
-            foreach (var p in upserts) b[p.Id] = p;
-            Interlocked.Exchange(ref snapshot, b.ToImmutable());
+            var builder = replace ? ImmutableDictionary.CreateBuilder<long, Product>() : Volatile.Read(ref snapshot).ToBuilder();
+            foreach (long id in deletes) builder.Remove(id);
+            foreach (var product in upserts) builder[product.Id] = product;
+            Interlocked.Exchange(ref snapshot, builder.ToImmutable());
             return;
         }
         if (mode == "concurrent")
         {
             if (replace) concurrent.Clear();
             foreach (long id in deletes) concurrent.TryRemove(id, out _);
-            foreach (var p in upserts) concurrent[p.Id] = p;
+            foreach (var product in upserts) concurrent[product.Id] = product;
             return;
         }
         void Update()
         {
             if (replace) map.Clear();
             foreach (long id in deletes) map.Remove(id);
-            foreach (var p in upserts) map[p.Id] = p;
+            foreach (var product in upserts) map[product.Id] = product;
         }
-        if (mode == "unsafe") Update(); else if (mode == "synchronized") lock (gate) Update(); else throw new InvalidOperationException("unknown cache strategy");
+        if (mode == "unsafe")
+        {
+            Update();
+        }
+        else if (mode == "synchronized")
+        {
+            lock (gate) Update();
+        }
+        else
+        {
+            throw new InvalidOperationException("unknown cache strategy");
+        }
     }
     public async Task Refresh()
     {
         await refreshGate.WaitAsync();
         try
         {
-            await using var c = new MySqlConnection(cs);
-            await c.OpenAsync();
-            await using var tx = await c.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
-            await using var cmd = c.CreateCommand();
-            cmd.Transaction = tx;
+            await using var connection = new MySqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
             var events = new List<(long Change, long Product)>();
             async Task ReadEvents(bool bounded)
             {
-                cmd.Parameters.Clear();
-                cmd.CommandText = "SELECT change_id,product_id FROM product_changes ORDER BY change_id" + (bounded ? " LIMIT 1000" : "");
-                await using var rr = await cmd.ExecuteReaderAsync();
-                while (await rr.ReadAsync()) events.Add((rr.GetInt64(0), rr.GetInt64(1)));
+                command.Parameters.Clear();
+                command.CommandText = "SELECT change_id,product_id FROM product_changes ORDER BY change_id" + (bounded ? " LIMIT 1000" : "");
+                await using var reader = await command.ExecuteReaderAsync();
+                while (await reader.ReadAsync()) events.Add((reader.GetInt64(0), reader.GetInt64(1)));
             }
             if (!initialized || Sync == "full")
             {
-                cmd.CommandText = "SELECT id,name,last_updated_time FROM products";
-                var all = await Rows(cmd);
-                Apply(all, new(), true);
-                Advance(all);
+                command.CommandText = "SELECT id,name,last_updated_time FROM products";
+                var allProducts = await Rows(command);
+                Apply(allProducts, new(), true);
+                Advance(allProducts);
                 if (Sync == "journal") await ReadEvents(false);
             }
             else if (Sync == "watermark")
             {
-                cmd.CommandText = "SELECT id,name,last_updated_time FROM products WHERE id>@id OR last_updated_time>=@time";
-                cmd.Parameters.AddWithValue("@id", markId);
-                cmd.Parameters.AddWithValue("@time", markTime);
-                var changes = await Rows(cmd);
+                command.CommandText = "SELECT id,name,last_updated_time FROM products WHERE id>@id OR last_updated_time>=@time";
+                command.Parameters.AddWithValue("@id", markId);
+                command.Parameters.AddWithValue("@time", markTime);
+                var changes = await Rows(command);
                 Apply(changes, new(), false);
                 Advance(changes);
             }
@@ -638,24 +668,31 @@ public sealed class Catalog
                 await ReadEvents(true);
                 var upserts = new List<Product>();
                 var deletes = new HashSet<long>();
-                foreach (long id in events.Select(e => e.Product).Distinct())
+                foreach (long id in events.Select(changeEvent => changeEvent.Product).Distinct())
                 {
-                    cmd.Parameters.Clear();
-                    cmd.CommandText = "SELECT id,name,last_updated_time FROM products WHERE id=@id";
-                    cmd.Parameters.AddWithValue("@id", id);
-                    var found = await Rows(cmd);
-                    if (found.Count == 0) deletes.Add(id); else upserts.Add(found[0]);
+                    command.Parameters.Clear();
+                    command.CommandText = "SELECT id,name,last_updated_time FROM products WHERE id=@id";
+                    command.Parameters.AddWithValue("@id", id);
+                    var found = await Rows(command);
+                    if (found.Count == 0)
+                    {
+                        deletes.Add(id);
+                    }
+                    else
+                    {
+                        upserts.Add(found[0]);
+                    }
                 }
                 Apply(upserts, deletes, false);
             }
             else throw new InvalidOperationException("sync strategy");
             foreach (var batch in events.Chunk(1000))
             {
-                cmd.Parameters.Clear();
-                cmd.CommandText = "DELETE FROM product_changes WHERE change_id IN (" + string.Join(",", batch.Select(e => e.Change.ToString(System.Globalization.CultureInfo.InvariantCulture))) + ")";
-                await cmd.ExecuteNonQueryAsync();
+                command.Parameters.Clear();
+                command.CommandText = "DELETE FROM product_changes WHERE change_id IN (" + string.Join(",", batch.Select(changeEvent => changeEvent.Change.ToString(System.Globalization.CultureInfo.InvariantCulture))) + ")";
+                await command.ExecuteNonQueryAsync();
             }
-            await tx.CommitAsync();
+            await transaction.CommitAsync();
             initialized = true;
         }
         finally
@@ -667,30 +704,30 @@ public sealed class Catalog
 }
 public sealed class RefreshWorker(Catalog cache, ILogger<RefreshWorker> log) : BackgroundService
 {
-    protected override async Task ExecuteAsync(CancellationToken ct)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
-        while (await timer.WaitForNextTickAsync(ct))
+        while (await timer.WaitForNextTickAsync(stoppingToken))
         {
             try
             {
                 await cache.Refresh();
             }
-            catch (Exception e)
+            catch (Exception exception)
             {
-                log.LogError(e, "refresh failed");
+                log.LogError(exception, "refresh failed");
             }
         }
     }
 }
 public sealed class RequestData
 {
-    private readonly string[] data = Enumerable.Range(1, 100000).Select(n => $"Product {n}").ToArray();
+    private readonly string[] data = Enumerable.Range(1, 100000).Select(productNumber => $"Product {productNumber}").ToArray();
     public Guid Id { get; } = Guid.NewGuid();
 }
 public sealed class SharedData
 {
-    private readonly string[] data = Enumerable.Range(1, 100000).Select(n => $"Product {n}").ToArray();
+    private readonly string[] data = Enumerable.Range(1, 100000).Select(productNumber => $"Product {productNumber}").ToArray();
     public Guid Id { get; } = Guid.NewGuid();
 }
 public static class Lab
@@ -700,17 +737,17 @@ public static class Lab
         if (stock < 0 || requests < 1 || requests > 2000) throw new ArgumentException();
         int remaining = stock, accepted = 0;
         object gate = new();
-        Parallel.For(0, requests, i =>
+        Parallel.For(0, requests, requestIndex =>
         {
-            bool ok = false;
+            bool reserved = false;
             if (mode == "unsafe")
             {
-                int n = remaining;
+                int observedStock = remaining;
                 Thread.Yield();
-                if (n > 0)
+                if (observedStock > 0)
                 {
-                    remaining = n - 1;
-                    ok = true;
+                    remaining = observedStock - 1;
+                    reserved = true;
                 }
             }
             else if (mode == "lock")
@@ -720,54 +757,54 @@ public static class Lab
                     if (remaining > 0)
                     {
                         remaining--;
-                        ok = true;
+                        reserved = true;
                     }
                 }
             }
             else if (mode == "atomic")
             {
-                int n;
+                int observedStock;
                 do
                 {
-                    n = Volatile.Read(ref remaining);
-                    if (n <= 0) break;
-                } while (Interlocked.CompareExchange(ref remaining, n - 1, n) != n);
-                ok = n > 0;
+                    observedStock = Volatile.Read(ref remaining);
+                    if (observedStock <= 0) break;
+                } while (Interlocked.CompareExchange(ref remaining, observedStock - 1, observedStock) != observedStock);
+                reserved = observedStock > 0;
             }
             else throw new ArgumentException();
-            if (ok) Interlocked.Increment(ref accepted);
+            if (reserved) Interlocked.Increment(ref accepted);
         });
         return new { accepted, remaining, correct = accepted == Math.Min(stock, requests) && remaining == Math.Max(0, stock - requests) };
     }
-    public static long Work(int i, int rounds)
+    public static long Work(int seed, int rounds)
     {
         unchecked
         {
-            ulong x = (ulong)i + 1;
-            for (int j = 0; j < rounds; j++)
+            ulong state = (ulong)seed + 1;
+            for (int round = 0; round < rounds; round++)
             {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
             }
-            return (long)x;
+            return (long)state;
         }
     }
     public static object Cpu(int count, int rounds, int workers)
     {
         if (count < 1 || count > 100000 || rounds < 1 || rounds > 1000 || workers < 1 || workers > 32) throw new ArgumentException();
-        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         long sum = 0;
-        Parallel.For(0, workers, new ParallelOptions { MaxDegreeOfParallelism = workers }, k =>
+        Parallel.For(0, workers, new ParallelOptions { MaxDegreeOfParallelism = workers }, workerIndex =>
         {
             long local = 0;
             unchecked
             {
-                for (int i = k; i < count; i += workers) local += Work(i, rounds);
+                for (int itemIndex = workerIndex; itemIndex < count; itemIndex += workers) local += Work(itemIndex, rounds);
             }
             Interlocked.Add(ref sum, local);
         });
-        return new { checksum = sum.ToString(), elapsedNs = sw.Elapsed.TotalNanoseconds, processors = Environment.ProcessorCount };
+        return new { checksum = sum.ToString(), elapsedNs = stopwatch.Elapsed.TotalNanoseconds, processors = Environment.ProcessorCount };
     }
     public static async Task<object> Stampede(bool single, int requests)
     {
