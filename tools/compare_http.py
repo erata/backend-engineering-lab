@@ -1,19 +1,32 @@
 """Smoke contract checks against exactly one running edition; no performance ranking."""
-import argparse,json,urllib.request,urllib.error,time
-p=argparse.ArgumentParser();p.add_argument('--url',default='http://localhost:8080');a=p.parse_args();base=a.url.rstrip('/')
+import argparse
+import json
+import urllib.request
+import urllib.error
+import time
+p=argparse.ArgumentParser()
+p.add_argument('--url',default='http://localhost:8080')
+a=p.parse_args()
+base=a.url.rstrip('/')
 def call(path,method='GET',body=None):
  req=urllib.request.Request(base+path,method=method,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json'})
  with urllib.request.urlopen(req,timeout=120) as response:
-  data=response.read();return json.loads(data) if data else None
+  data=response.read()
+  return json.loads(data) if data else None
 for attempt in range(60):
- try: page=call('/api/products?page=2&size=10');break
+ try:
+     page=call('/api/products?page=2&size=10')
+     break
  except Exception:
-  if attempt==59:raise
+  if attempt==59:
+      raise
   time.sleep(2)
 assert len(page['items'])==10 and page['items'][0]['id']==11
 for mode in ['atomic','lock']:
  assert call('/lab/concurrency/reserve?mode='+mode+'&stock=100&requests=200','POST')['correct']
-a=call('/lab/cpu/sequential?count=10000&rounds=100');b=call('/lab/cpu/parallel?count=10000&rounds=100&workers=4');assert a['checksum']==b['checksum']
+a=call('/lab/cpu/sequential?count=10000&rounds=100')
+b=call('/lab/cpu/parallel?count=10000&rounds=100&workers=4')
+assert a['checksum']==b['checksum']
 assert call('/lab/resources/stampede?single=true')['loads']==1
 assert call('/lab/resources/pool?permits=5')['peak']<=5
 assert len(call('/lab/io/concurrent'))==3
@@ -26,21 +39,34 @@ assert call(f'/lab/di/captive?mode={fresh}')['id']!=call(f'/lab/di/captive?mode=
 assert call('/lab/di/mutable?mode=request&user=smoke')['correct']
 # Lab 08 real pool and Lab 07 transactional events (rollback must not leave an audit row or price behind).
 assert call('/lab/resources/db?pool=5&ms=5')['pool']==5
-pid=int(time.time())%1000000+2000000;before=call(f'/lab/events/state?id={pid}')['auditCount']
-call(f'/lab/events/price-change?id={pid}&cents=10&mode=direct','POST');call(f'/lab/events/price-change?id={pid}&cents=20&mode=event','POST')
-try: call(f'/lab/events/price-change?id={pid}&cents=99&mode=event&rollback=true','POST');raise AssertionError('rollback must fail')
-except urllib.error.HTTPError as e: assert e.code==500
+pid=int(time.time())%1000000+2000000
+before=call(f'/lab/events/state?id={pid}')['auditCount']
+call(f'/lab/events/price-change?id={pid}&cents=10&mode=direct','POST')
+call(f'/lab/events/price-change?id={pid}&cents=20&mode=event','POST')
+try:
+    call(f'/lab/events/price-change?id={pid}&cents=99&mode=event&rollback=true','POST')
+    raise AssertionError('rollback must fail')
+except urllib.error.HTTPError as e:
+    assert e.code==500
 for _ in range(20):
  st=call(f'/lab/events/state?id={pid}')
- if st['auditCount']-before==2: break
+ if st['auditCount']-before==2:
+     break
  time.sleep(.25)
 assert st['auditCount']-before==2 and st['cents']==20,st
 def refresh():
  for i in range(20):
-  try: return call('/lab/cache/refresh','POST')
+  try:
+      return call('/lab/cache/refresh','POST')
   except urllib.error.HTTPError as e:
-   if e.code!=409: raise
+   if e.code!=409:
+       raise
    time.sleep(.5)
  raise RuntimeError('refresh busy')
-new=call('/api/products','POST',{'name':'Null timestamp smoke'});id=new['id'];refresh();assert call(f'/api/products/{id}')['name']=='Null timestamp smoke';call(f'/api/products/{id}','DELETE');refresh()
+new=call('/api/products','POST',{'name':'Null timestamp smoke'})
+id=new['id']
+refresh()
+assert call(f'/api/products/{id}')['name']=='Null timestamp smoke'
+call(f'/api/products/{id}','DELETE')
+refresh()
 print('PASS: HTTP pagination, stock, checksum, single-flight, pool, I/O, DI (lifetime, captive, mutable), DB pool, transactional events, null insert')

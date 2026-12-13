@@ -8,7 +8,9 @@ History (see docs/VALIDATION_STATUS.md, F6/F8):
   * ThreadingHTTPServer used one OS thread per open keep-alive connection; with virtual-thread clients (hundreds of
     concurrent connections) it grew to >3,000 Python threads, GIL contention made it slow and the backend timed out.
 """
-import asyncio, json, socket
+import asyncio
+import json
+import socket
 
 DELAYS = {'/product': .1, '/inventory': .2, '/pricing': .3}
 

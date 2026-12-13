@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Run JMH in separate forks; preserve raw JSON, command, environment, and Markdown."""
-import argparse, datetime, hashlib, json, os, platform, subprocess, sys
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import platform
+import subprocess
+import sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 JAR = ROOT/'implementations/spring-boot/benchmarks-jmh/target/benchmarks.jar'
@@ -44,12 +51,16 @@ def main():
     parser.add_argument('--java',default='java',help='path to Java 25 executable')
     parser.add_argument('--suite',choices=['cache','engineering','all'],default='cache',help='cache = Lab 01 CacheBenchmark; engineering = Lab 02/05 kernels')
     args=parser.parse_args()
-    if not JAR.is_file(): parser.error('Build the Maven reactor first (mvn ... package).')
-    out=ROOT/'reports/runs'/datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ');out.mkdir(parents=True)
+    if not JAR.is_file():
+        parser.error('Build the Maven reactor first (mvn ... package).')
+    out=ROOT/'reports/runs'/datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    out.mkdir(parents=True)
     meta={'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'os':platform.platform(),'machine':platform.machine(),'processor':platform.processor(),'logical_cpu_count':os.cpu_count(),'note':args.note,'smoke':args.smoke,'java':capture([args.java,'-version']),'java_system':capture([args.java,'-XshowSettings:system','-version']),'git_commit':capture(['git','rev-parse','HEAD']),'git_status':capture(['git','status','--porcelain']),'jar_sha256':hashlib.sha256(JAR.read_bytes()).hexdigest(),'commands':[],'status':'running'}
     env=out/'environment.json'
-    def save(): env.write_text(json.dumps(meta,indent=2)+'\n',encoding='utf-8')
-    save();files=[]
+    def save():
+        env.write_text(json.dumps(meta,indent=2)+'\n',encoding='utf-8')
+    save()
+    files=[]
     try:
         runs=[]
         if args.suite in ('cache','all'):
@@ -59,14 +70,22 @@ def main():
         for name,selector in runs:
             file=out/(name+'.json')
             cmd=[args.java,'-jar',str(JAR),*selector,'-rf','json','-rff',str(file),'-prof','gc']
-            if args.smoke: cmd += ['-f','1','-wi','1','-i','1','-w','1s','-r','1s']
-            meta['commands'].append(cmd);save()
-            subprocess.run(cmd,cwd=ROOT,check=True);files.append(file)
-        meta['status']='completed';write_report(out,meta,files)
+            if args.smoke:
+                cmd += ['-f','1','-wi','1','-i','1','-w','1s','-r','1s']
+            meta['commands'].append(cmd)
+            save()
+            subprocess.run(cmd,cwd=ROOT,check=True)
+            files.append(file)
+        meta['status']='completed'
+        write_report(out,meta,files)
         if args.smoke:
-            path=out/'REPORT.md';path.write_text('> **Smoke run only. Do not use these scores as benchmark evidence.**\n\n'+path.read_text(encoding='utf-8'),encoding='utf-8')
+            path=out/'REPORT.md'
+            path.write_text('> **Smoke run only. Do not use these scores as benchmark evidence.**\n\n'+path.read_text(encoding='utf-8'),encoding='utf-8')
     except BaseException:
-        meta['status']='failed';raise
-    finally: save()
+        meta['status']='failed'
+        raise
+    finally:
+        save()
     print(out/'REPORT.md')
-if __name__=='__main__': main()
+if __name__=='__main__':
+    main()
