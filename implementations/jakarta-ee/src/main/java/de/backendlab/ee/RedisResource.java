@@ -71,7 +71,7 @@ public class RedisResource {
     private static final Jsonb JSON = JsonbBuilder.create();
 
     @Resource(lookup = "java:app/jdbc/LabDS")
-    DataSource ds;
+    DataSource dataSource;
 
     private final String instance = System.getenv().getOrDefault("HOSTNAME", "local");
     private final ConcurrentHashMap<String, CompletableFuture<String>> inflight =
@@ -85,10 +85,10 @@ public class RedisResource {
         // demand, so a
         // deployment without Redis never connects.
         poolMax = Integer.parseInt(System.getenv().getOrDefault("REDIS_POOL_MAX", "8"));
-        var pool = new ConnectionPoolConfig();
-        pool.setMaxTotal(poolMax);
-        pool.setMaxIdle(poolMax);
-        pool.setMaxWait(Duration.ofMillis(500));
+        var poolConfig = new ConnectionPoolConfig();
+        poolConfig.setMaxTotal(poolMax);
+        poolConfig.setMaxIdle(poolMax);
+        poolConfig.setMaxWait(Duration.ofMillis(500));
         redis =
                 RedisClient.builder()
                         .hostAndPort(System.getenv().getOrDefault("REDIS_HOST", "localhost"), 6379)
@@ -97,7 +97,7 @@ public class RedisResource {
                                         .connectionTimeoutMillis(500)
                                         .socketTimeoutMillis(500)
                                         .build())
-                        .poolConfig(pool)
+                        .poolConfig(poolConfig)
                         .build();
     }
 
@@ -123,7 +123,7 @@ public class RedisResource {
         if (!Set.of("none", "local", "distributed").contains(mode)) {
             throw new BadRequestException("mode none|local|distributed");
         }
-        long t0 = System.nanoTime();
+        long startNanos = System.nanoTime();
         String key = "lab:product:" + id;
         try {
             String value = redis.get(key);
@@ -145,8 +145,8 @@ public class RedisResource {
                     "instance",
                     instance,
                     "ms",
-                    (System.nanoTime() - t0) / 1e6);
-        } catch (JedisException e) {
+                    (System.nanoTime() - startNanos) / 1e6);
+        } catch (JedisException exception) {
             // Fail open, as in the other ports: serve from MySQL without caching.
             FALLBACKS.incrementAndGet();
             return Map.of(
@@ -157,9 +157,9 @@ public class RedisResource {
                     "instance",
                     instance,
                     "ms",
-                    (System.nanoTime() - t0) / 1e6,
+                    (System.nanoTime() - startNanos) / 1e6,
                     "error",
-                    e.getClass().getSimpleName());
+                    exception.getClass().getSimpleName());
         }
     }
 
@@ -175,15 +175,16 @@ public class RedisResource {
     }
 
     private String name(long id) {
-        try (var c = ds.getConnection();
-                var st = c.prepareStatement("SELECT name FROM products WHERE id=?")) {
-            st.setLong(1, id);
-            try (var rs = st.executeQuery()) {
-                rs.next();
-                return rs.getString(1);
+        try (var connection = dataSource.getConnection();
+                var statement =
+                        connection.prepareStatement("SELECT name FROM products WHERE id=?")) {
+            statement.setLong(1, id);
+            try (var resultSet = statement.executeQuery()) {
+                resultSet.next();
+                return resultSet.getString(1);
             }
-        } catch (SQLException e) {
-            throw new IllegalStateException(e);
+        } catch (SQLException exception) {
+            throw new IllegalStateException(exception);
         }
     }
 
@@ -192,56 +193,56 @@ public class RedisResource {
         String value = productJson(id, name(id));
         try {
             Thread.sleep(100);
-        } catch (InterruptedException e) {
+        } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException(e);
+            throw new IllegalStateException(exception);
         }
         redis.set(key, value, SetParams.setParams().px(TTL_MS));
         return value;
     }
 
     private String local(long id, String key) {
-        var mine = new CompletableFuture<String>();
-        var leader = inflight.putIfAbsent(key, mine);
+        var ownLoad = new CompletableFuture<String>();
+        var leader = inflight.putIfAbsent(key, ownLoad);
         if (leader != null) {
             try {
                 return leader.join();
-            } catch (CompletionException e) {
-                throw e.getCause() instanceof RuntimeException cause ? cause : e;
+            } catch (CompletionException exception) {
+                throw exception.getCause() instanceof RuntimeException cause ? cause : exception;
             }
         }
         try {
-            String v = redis.get(key);
-            if (v == null) {
-                v = load(id, key);
+            String cachedValue = redis.get(key);
+            if (cachedValue == null) {
+                cachedValue = load(id, key);
             }
-            mine.complete(v);
-            return v;
-        } catch (RuntimeException e) {
-            mine.completeExceptionally(e);
-            throw e;
+            ownLoad.complete(cachedValue);
+            return cachedValue;
+        } catch (RuntimeException exception) {
+            ownLoad.completeExceptionally(exception);
+            throw exception;
         } finally {
-            inflight.remove(key, mine);
+            inflight.remove(key, ownLoad);
         }
     }
 
     private String distributed(long id, String key) throws InterruptedException {
-        String lock = "lab:lock:" + id;
+        String lockKey = "lab:lock:" + id;
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(LEASE_MS);
         while (System.nanoTime() < deadline) {
             String token = instance + "-" + UUID.randomUUID();
-            if ("OK".equals(redis.set(lock, token, SetParams.setParams().nx().px(LEASE_MS)))) {
+            if ("OK".equals(redis.set(lockKey, token, SetParams.setParams().nx().px(LEASE_MS)))) {
                 try {
-                    String v = redis.get(key);
-                    return v != null ? v : load(id, key);
+                    String cachedValue = redis.get(key);
+                    return cachedValue != null ? cachedValue : load(id, key);
                 } finally {
-                    redis.eval(RELEASE_LOCK, List.of(lock), List.of(token));
+                    redis.eval(RELEASE_LOCK, List.of(lockKey), List.of(token));
                 }
             }
             Thread.sleep(10);
-            String v = redis.get(key);
-            if (v != null) {
-                return v;
+            String cachedValue = redis.get(key);
+            if (cachedValue != null) {
+                return cachedValue;
             }
         }
         throw new IllegalStateException("lock not acquired within lease");
@@ -266,12 +267,12 @@ public class RedisResource {
     @Path("loads")
     public Map<String, Object> loads(@DefaultValue("42") @QueryParam("id") long id) {
         lab();
-        String v = redis.get("lab:loads:" + id);
+        String cachedValue = redis.get("lab:loads:" + id);
         return Map.of(
                 "id",
                 id,
                 "loads",
-                v == null ? 0 : Long.parseLong(v),
+                cachedValue == null ? 0 : Long.parseLong(cachedValue),
                 "fallbacks",
                 FALLBACKS.get(),
                 "client",
@@ -289,20 +290,20 @@ public class RedisResource {
     public Map<String, Object> lockCheck(@DefaultValue("42") @QueryParam("id") long id)
             throws InterruptedException {
         lab();
-        String lock = "lab:lockcheck:" + id;
-        redis.del(lock);
-        redis.set(lock, "A", SetParams.setParams().nx().px(200));
+        String lockKey = "lab:lockcheck:" + id;
+        redis.del(lockKey);
+        redis.set(lockKey, "A", SetParams.setParams().nx().px(200));
         Thread.sleep(300);
-        boolean bAcquired =
-                "OK".equals(redis.set(lock, "B", SetParams.setParams().nx().px(LEASE_MS)));
+        boolean tokenBAcquired =
+                "OK".equals(redis.set(lockKey, "B", SetParams.setParams().nx().px(LEASE_MS)));
         long releasedByA =
-                ((Number) redis.eval(RELEASE_LOCK, List.of(lock), List.of("A"))).longValue();
-        String holder = redis.get(lock);
+                ((Number) redis.eval(RELEASE_LOCK, List.of(lockKey), List.of("A"))).longValue();
+        String holder = redis.get(lockKey);
         long releasedByB =
-                ((Number) redis.eval(RELEASE_LOCK, List.of(lock), List.of("B"))).longValue();
+                ((Number) redis.eval(RELEASE_LOCK, List.of(lockKey), List.of("B"))).longValue();
         return Map.of(
                 "bAcquiredAfterExpiry",
-                bAcquired,
+                tokenBAcquired,
                 "staleOwnerDeleted",
                 releasedByA,
                 "holderAfterStaleRelease",
@@ -310,6 +311,6 @@ public class RedisResource {
                 "ownerDeleted",
                 releasedByB,
                 "correct",
-                bAcquired && releasedByA == 0 && "B".equals(holder) && releasedByB == 1);
+                tokenBAcquired && releasedByA == 0 && "B".equals(holder) && releasedByB == 1);
     }
 }

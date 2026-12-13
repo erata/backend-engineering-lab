@@ -31,8 +31,8 @@ public class CacheLifecycle implements ApplicationRunner {
     public void tick() {
         try {
             refresh.refresh();
-        } catch (RuntimeException e) {
-            LOG.warn("Cache refresh failed; next tick will retry", e);
+        } catch (RuntimeException exception) {
+            LOG.warn("Cache refresh failed; next tick will retry", exception);
         }
     }
 }

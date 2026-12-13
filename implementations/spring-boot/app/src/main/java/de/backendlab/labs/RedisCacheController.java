@@ -63,7 +63,7 @@ public class RedisCacheController {
 
     private final StringRedisTemplate redis;
     private final JdbcTemplate jdbc;
-    private final ObjectMapper json;
+    private final ObjectMapper objectMapper;
     private final String instance;
     private final ConcurrentHashMap<String, CompletableFuture<String>> inflight =
             new ConcurrentHashMap<>();
@@ -71,11 +71,11 @@ public class RedisCacheController {
     public RedisCacheController(
             StringRedisTemplate redis,
             JdbcTemplate jdbc,
-            ObjectMapper json,
+            ObjectMapper objectMapper,
             @Value("${HOSTNAME:local}") String instance) {
         this.redis = redis;
         this.jdbc = jdbc;
-        this.json = json;
+        this.objectMapper = objectMapper;
         this.instance = instance;
     }
 
@@ -83,10 +83,10 @@ public class RedisCacheController {
     public Map<String, Object> product(
             @PathVariable long id, @RequestParam(defaultValue = "distributed") String mode)
             throws InterruptedException {
-        long t0 = System.nanoTime();
+        long startNanos = System.nanoTime();
         try {
-            return cached(id, mode, t0);
-        } catch (DataAccessException e) {
+            return cached(id, mode, startNanos);
+        } catch (DataAccessException exception) {
             // Fail open: Redis unavailable (connection refused or 500 ms command timeout) -> serve
             // from MySQL without
             // caching. Availability is kept, but every request now hits the database (no stampede
@@ -100,13 +100,14 @@ public class RedisCacheController {
                     "instance",
                     instance,
                     "ms",
-                    (System.nanoTime() - t0) / 1e6,
+                    (System.nanoTime() - startNanos) / 1e6,
                     "error",
-                    e.getClass().getSimpleName());
+                    exception.getClass().getSimpleName());
         }
     }
 
-    private Map<String, Object> cached(long id, String mode, long t0) throws InterruptedException {
+    private Map<String, Object> cached(long id, String mode, long startNanos)
+            throws InterruptedException {
         String key = "lab:product:" + id;
         String value = redis.opsForValue().get(key);
         String source = "redis";
@@ -129,7 +130,7 @@ public class RedisCacheController {
                 "instance",
                 instance,
                 "ms",
-                (System.nanoTime() - t0) / 1e6);
+                (System.nanoTime() - startNanos) / 1e6);
     }
 
     private String name(long id) {
@@ -144,7 +145,7 @@ public class RedisCacheController {
         Map<String, Object> product = new LinkedHashMap<>();
         product.put("id", id);
         product.put("name", name);
-        return json.writeValueAsString(product);
+        return objectMapper.writeValueAsString(product);
     }
 
     private String load(long id, String key) {
@@ -152,62 +153,62 @@ public class RedisCacheController {
         String value = productJson(id, name(id));
         try {
             Thread.sleep(100);
-        } catch (InterruptedException e) {
+        } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException(e);
+            throw new IllegalStateException(exception);
         }
         redis.opsForValue().set(key, value, TTL);
         return value;
     }
 
     private String local(long id, String key) {
-        var mine = new CompletableFuture<String>();
-        var leader = inflight.putIfAbsent(key, mine);
+        var ownLoad = new CompletableFuture<String>();
+        var leader = inflight.putIfAbsent(key, ownLoad);
         if (leader != null) {
             try {
                 return leader.join();
-            } catch (CompletionException e) {
+            } catch (CompletionException exception) {
                 // Rethrow the leader's own exception (e.g. a Redis DataAccessException) so that
                 // followers take the
                 // same fail-open path as the leader instead of failing with a wrapped exception.
-                if (e.getCause() instanceof RuntimeException cause) {
+                if (exception.getCause() instanceof RuntimeException cause) {
                     throw cause;
                 }
-                throw e;
+                throw exception;
             }
         }
         try {
-            String v = redis.opsForValue().get(key);
-            if (v == null) {
-                v = load(id, key);
+            String cachedValue = redis.opsForValue().get(key);
+            if (cachedValue == null) {
+                cachedValue = load(id, key);
             }
-            mine.complete(v);
-            return v;
-        } catch (RuntimeException e) {
-            mine.completeExceptionally(e);
-            throw e;
+            ownLoad.complete(cachedValue);
+            return cachedValue;
+        } catch (RuntimeException exception) {
+            ownLoad.completeExceptionally(exception);
+            throw exception;
         } finally {
-            inflight.remove(key, mine);
+            inflight.remove(key, ownLoad);
         }
     }
 
     private String distributed(long id, String key) throws InterruptedException {
-        String lock = "lab:lock:" + id;
+        String lockKey = "lab:lock:" + id;
         long deadline = System.nanoTime() + LEASE.toNanos();
         while (System.nanoTime() < deadline) {
             String token = instance + "-" + UUID.randomUUID();
-            if (Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(lock, token, LEASE))) {
+            if (Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(lockKey, token, LEASE))) {
                 try {
-                    String v = redis.opsForValue().get(key);
-                    return v != null ? v : load(id, key);
+                    String cachedValue = redis.opsForValue().get(key);
+                    return cachedValue != null ? cachedValue : load(id, key);
                 } finally {
-                    redis.execute(RELEASE_LOCK, List.of(lock), token);
+                    redis.execute(RELEASE_LOCK, List.of(lockKey), token);
                 }
             }
             Thread.sleep(10);
-            String v = redis.opsForValue().get(key);
-            if (v != null) {
-                return v;
+            String cachedValue = redis.opsForValue().get(key);
+            if (cachedValue != null) {
+                return cachedValue;
             }
         }
         throw new IllegalStateException("lock not acquired within lease");
@@ -230,12 +231,12 @@ public class RedisCacheController {
 
     @GetMapping("/loads")
     public Map<String, Object> loads(@RequestParam(defaultValue = "42") long id) {
-        String v = redis.opsForValue().get("lab:loads:" + id);
+        String cachedValue = redis.opsForValue().get("lab:loads:" + id);
         return Map.of(
                 "id",
                 id,
                 "loads",
-                v == null ? 0 : Long.parseLong(v),
+                cachedValue == null ? 0 : Long.parseLong(cachedValue),
                 "fallbacks",
                 FALLBACKS.get(),
                 "client",
@@ -251,17 +252,18 @@ public class RedisCacheController {
     @PostMapping("/lock-check")
     public Map<String, Object> lockCheck(@RequestParam(defaultValue = "42") long id)
             throws InterruptedException {
-        String lock = "lab:lockcheck:" + id;
-        redis.delete(lock);
-        redis.opsForValue().setIfAbsent(lock, "A", Duration.ofMillis(200));
+        String lockKey = "lab:lockcheck:" + id;
+        redis.delete(lockKey);
+        redis.opsForValue().setIfAbsent(lockKey, "A", Duration.ofMillis(200));
         Thread.sleep(300);
-        boolean bAcquired = Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(lock, "B", LEASE));
-        Long releasedByA = redis.execute(RELEASE_LOCK, List.of(lock), "A");
-        String holder = redis.opsForValue().get(lock);
-        Long releasedByB = redis.execute(RELEASE_LOCK, List.of(lock), "B");
+        boolean tokenBAcquired =
+                Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(lockKey, "B", LEASE));
+        Long releasedByA = redis.execute(RELEASE_LOCK, List.of(lockKey), "A");
+        String holder = redis.opsForValue().get(lockKey);
+        Long releasedByB = redis.execute(RELEASE_LOCK, List.of(lockKey), "B");
         return Map.of(
                 "bAcquiredAfterExpiry",
-                bAcquired,
+                tokenBAcquired,
                 "staleOwnerDeleted",
                 releasedByA,
                 "holderAfterStaleRelease",
@@ -269,12 +271,12 @@ public class RedisCacheController {
                 "ownerDeleted",
                 releasedByB,
                 "correct",
-                bAcquired && releasedByA == 0 && "B".equals(holder) && releasedByB == 1);
+                tokenBAcquired && releasedByA == 0 && "B".equals(holder) && releasedByB == 1);
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
     @ResponseStatus(HttpStatus.BAD_REQUEST)
-    public Object invalid(IllegalArgumentException e) {
-        return Map.of("error", String.valueOf(e.getMessage()));
+    public Object invalid(IllegalArgumentException exception) {
+        return Map.of("error", String.valueOf(exception.getMessage()));
     }
 }

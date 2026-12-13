@@ -59,8 +59,8 @@ public class EventController {
 
     @ExceptionHandler(IllegalArgumentException.class)
     @ResponseStatus(org.springframework.http.HttpStatus.BAD_REQUEST)
-    public Object invalid(IllegalArgumentException e) {
-        return Map.of("error", String.valueOf(e.getMessage()));
+    public Object invalid(IllegalArgumentException exception) {
+        return Map.of("error", String.valueOf(exception.getMessage()));
     }
 
     public record PriceChanged(long id, long cents, boolean fail) {}
@@ -79,17 +79,17 @@ public class EventController {
          */
         @Bean(name = "auditExecutor", destroyMethod = "shutdown")
         ExecutorService auditExecutor() {
-            var n = new java.util.concurrent.atomic.AtomicInteger();
+            var threadCounter = new java.util.concurrent.atomic.AtomicInteger();
             return new ThreadPoolExecutor(
                     2,
                     2,
                     0,
                     TimeUnit.SECONDS,
                     new ArrayBlockingQueue<>(10_000),
-                    r -> {
-                        var t = new Thread(r, "audit-" + n.incrementAndGet());
-                        t.setDaemon(true);
-                        return t;
+                    task -> {
+                        var thread = new Thread(task, "audit-" + threadCounter.incrementAndGet());
+                        thread.setDaemon(true);
+                        return thread;
                     },
                     new ThreadPoolExecutor.AbortPolicy());
         }
@@ -101,9 +101,9 @@ public class EventController {
         private final JdbcTemplate jdbc;
         private final ApplicationEventPublisher publisher;
 
-        public PriceService(JdbcTemplate j, ApplicationEventPublisher p) {
-            jdbc = j;
-            publisher = p;
+        public PriceService(JdbcTemplate jdbcTemplate, ApplicationEventPublisher eventPublisher) {
+            jdbc = jdbcTemplate;
+            publisher = eventPublisher;
         }
 
         @Transactional
@@ -126,14 +126,14 @@ public class EventController {
         @Async("auditExecutor")
         @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
         @Transactional(propagation = Propagation.REQUIRES_NEW)
-        public void after(PriceChanged e) {
-            audit(e.id(), e.cents(), e.fail());
+        public void after(PriceChanged event) {
+            audit(event.id(), event.cents(), event.fail());
         }
 
         @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
         @Transactional(propagation = Propagation.REQUIRES_NEW)
-        public void afterInline(InlinePriceChanged e) {
-            audit(e.id(), e.cents(), e.fail());
+        public void afterInline(InlinePriceChanged event) {
+            audit(event.id(), event.cents(), event.fail());
         }
 
         public Map<String, Object> state(long id) {

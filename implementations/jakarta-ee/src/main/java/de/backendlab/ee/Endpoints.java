@@ -44,17 +44,19 @@ public class Endpoints {
 
     public record NameRequest(String name) {}
 
-    private String name(NameRequest req) {
-        if (req == null || req.name() == null || req.name().isBlank() || req.name().length() > 255)
-            throw new BadRequestException();
-        return req.name().strip();
+    private String name(NameRequest request) {
+        if (request == null
+                || request.name() == null
+                || request.name().isBlank()
+                || request.name().length() > 255) throw new BadRequestException();
+        return request.name().strip();
     }
 
     @POST
     @Path("api/products")
     @Consumes(MediaType.APPLICATION_JSON)
-    public jakarta.ws.rs.core.Response create(NameRequest req) {
-        long id = catalog.create(name(req));
+    public jakarta.ws.rs.core.Response create(NameRequest request) {
+        long id = catalog.create(name(request));
         return jakarta.ws.rs.core.Response.created(java.net.URI.create("/api/products/" + id))
                 .entity(Map.of("id", id, "cacheVisibility", "after refresh"))
                 .build();
@@ -63,8 +65,8 @@ public class Endpoints {
     @PUT
     @Path("api/products/{id}")
     @Consumes(MediaType.APPLICATION_JSON)
-    public jakarta.ws.rs.core.Response rename(@PathParam("id") long id, NameRequest req) {
-        if (!catalog.rename(id, name(req))) throw new NotFoundException();
+    public jakarta.ws.rs.core.Response rename(@PathParam("id") long id, NameRequest request) {
+        if (!catalog.rename(id, name(request))) throw new NotFoundException();
         return jakarta.ws.rs.core.Response.noContent().build();
     }
 
@@ -139,22 +141,22 @@ public class Endpoints {
     @Path("lab/resources/db")
     public jakarta.ws.rs.core.Response db(
             @DefaultValue("5") @QueryParam("pool") int pool,
-            @DefaultValue("30") @QueryParam("ms") int ms) {
+            @DefaultValue("30") @QueryParam("ms") int sleepMillis) {
         lab();
-        if ((pool != 5 && pool != 20) || ms < 1 || ms > 1000)
+        if ((pool != 5 && pool != 20) || sleepMillis < 1 || sleepMillis > 1000)
             throw new BadRequestException("pool 5|20, ms 1..1000");
-        long t0 = System.nanoTime();
-        try (var c = (pool == 5 ? pool5 : pool20).getConnection()) {
-            double waitMs = (System.nanoTime() - t0) / 1e6;
-            try (var st = c.prepareStatement("SELECT SLEEP(?)")) {
-                st.setDouble(1, ms / 1000.0);
-                st.execute();
+        long acquireStart = System.nanoTime();
+        try (var connection = (pool == 5 ? pool5 : pool20).getConnection()) {
+            double waitMs = (System.nanoTime() - acquireStart) / 1e6;
+            try (var statement = connection.prepareStatement("SELECT SLEEP(?)")) {
+                statement.setDouble(1, sleepMillis / 1000.0);
+                statement.execute();
             }
             return jakarta.ws.rs.core.Response.ok(Map.of("pool", pool, "waitMs", waitMs)).build();
-        } catch (java.sql.SQLException e) {
+        } catch (java.sql.SQLException exception) {
             return jakarta.ws.rs.core.Response.status(
                             jakarta.ws.rs.core.Response.Status.SERVICE_UNAVAILABLE)
-                    .entity(Map.of("pool", pool, "error", String.valueOf(e.getMessage())))
+                    .entity(Map.of("pool", pool, "error", String.valueOf(exception.getMessage())))
                     .build();
         }
     }
@@ -174,7 +176,7 @@ public class Endpoints {
     private static boolean isVirtual() {
         try {
             return (boolean) Thread.class.getMethod("isVirtual").invoke(Thread.currentThread());
-        } catch (ReflectiveOperationException e) {
+        } catch (ReflectiveOperationException exception) {
             return false;
         }
     }

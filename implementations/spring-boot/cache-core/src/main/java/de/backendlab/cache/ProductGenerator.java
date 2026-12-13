@@ -9,7 +9,7 @@ public final class ProductGenerator {
     public static List<Product> generate(int count) {
         if (count < 0) throw new IllegalArgumentException("negative count");
         return IntStream.rangeClosed(1, count)
-                .mapToObj(i -> new Product(i, "Product " + i, null))
+                .mapToObj(id -> new Product(id, "Product " + id, null))
                 .toList();
     }
 }

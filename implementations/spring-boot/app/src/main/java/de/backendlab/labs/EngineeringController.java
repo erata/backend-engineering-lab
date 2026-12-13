@@ -20,7 +20,7 @@ public class EngineeringController {
     private final HttpClient client = HttpClient.newHttpClient();
 
     @Value("${LAB_MOCK_URL:http://localhost:8090}")
-    String mock;
+    String mockBaseUrl;
 
     @PreDestroy
     public void stop() {
@@ -37,7 +37,7 @@ public class EngineeringController {
 
     @GetMapping("/io/{mode}")
     public CompletionStage<List<String>> io(@PathVariable String mode) {
-        return Experiments.io(client, mock, mode, executor);
+        return Experiments.io(client, mockBaseUrl, mode, executor);
     }
 
     @GetMapping("/io/concurrent-blocking")
@@ -51,7 +51,7 @@ public class EngineeringController {
                                 Executors.class
                                         .getMethod("newVirtualThreadPerTaskExecutor")
                                         .invoke(null);
-            } catch (ReflectiveOperationException e) {
+            } catch (ReflectiveOperationException exception) {
                 throw new IllegalArgumentException("Virtual threads require Java 21+");
             }
         } else if (!threadModel.equals("platform"))
@@ -64,13 +64,13 @@ public class EngineeringController {
                                         CompletableFuture.supplyAsync(
                                                 () -> {
                                                     try {
-                                                        var resp =
+                                                        var response =
                                                                 client.send(
                                                                         java.net.http.HttpRequest
                                                                                 .newBuilder(
                                                                                         java.net.URI
                                                                                                 .create(
-                                                                                                        mock
+                                                                                                        mockBaseUrl
                                                                                                                 + "/"
                                                                                                                 + path))
                                                                                 .timeout(
@@ -82,23 +82,23 @@ public class EngineeringController {
                                                                         java.net.http.HttpResponse
                                                                                 .BodyHandlers
                                                                                 .ofString());
-                                                        if (resp.statusCode() != 200)
+                                                        if (response.statusCode() != 200)
                                                             throw new IllegalStateException(
                                                                     "upstream failure");
-                                                        return resp.body();
-                                                    } catch (InterruptedException e) {
+                                                        return response.body();
+                                                    } catch (InterruptedException exception) {
                                                         Thread.currentThread().interrupt();
-                                                        throw new CompletionException(e);
-                                                    } catch (java.io.IOException e) {
-                                                        throw new CompletionException(e);
+                                                        throw new CompletionException(exception);
+                                                    } catch (java.io.IOException exception) {
+                                                        throw new CompletionException(exception);
                                                     }
                                                 },
                                                 chosen))
                         .toList();
         return CompletableFuture.allOf(jobs.toArray(CompletableFuture[]::new))
-                .thenApply(v -> jobs.stream().map(CompletableFuture::join).toList())
+                .thenApply(allDone -> jobs.stream().map(CompletableFuture::join).toList())
                 .whenComplete(
-                        (v, e) -> {
+                        (result, failure) -> {
                             if (chosen != executor) chosen.shutdown();
                         });
     }
@@ -120,19 +120,19 @@ public class EngineeringController {
             throw new IllegalArgumentException("tasks 1..10000, sleepMs 1..1000");
         if (!mode.equals("synchronized") && !mode.equals("reentrant"))
             throw new IllegalArgumentException("mode synchronized|reentrant");
-        ExecutorService vt;
+        ExecutorService virtualThreads;
         try {
-            vt =
+            virtualThreads =
                     (ExecutorService)
                             Executors.class
                                     .getMethod("newVirtualThreadPerTaskExecutor")
                                     .invoke(null);
-        } catch (ReflectiveOperationException e) {
+        } catch (ReflectiveOperationException exception) {
             throw new IllegalArgumentException("Virtual threads require Java 21+");
         }
-        long t0 = System.nanoTime();
-        for (int i = 0; i < tasks; i++)
-            vt.submit(
+        long startNanos = System.nanoTime();
+        for (int taskIndex = 0; taskIndex < tasks; taskIndex++)
+            virtualThreads.submit(
                     () -> {
                         try {
                             if (mode.equals("synchronized")) {
@@ -149,14 +149,15 @@ public class EngineeringController {
                                     lock.unlock();
                                 }
                             }
-                        } catch (InterruptedException e) {
+                        } catch (InterruptedException exception) {
                             Thread.currentThread().interrupt();
                         }
                         return null;
                     });
-        vt.shutdown();
-        if (!vt.awaitTermination(60, TimeUnit.SECONDS)) throw new IllegalStateException("timeout");
-        long elapsed = (System.nanoTime() - t0) / 1_000_000;
+        virtualThreads.shutdown();
+        if (!virtualThreads.awaitTermination(60, TimeUnit.SECONDS))
+            throw new IllegalStateException("timeout");
+        long elapsed = (System.nanoTime() - startNanos) / 1_000_000;
         String carriers =
                 System.getProperty(
                         "jdk.virtualThreadScheduler.parallelism",
@@ -190,7 +191,7 @@ public class EngineeringController {
     private boolean virtual() {
         try {
             return (boolean) Thread.class.getMethod("isVirtual").invoke(Thread.currentThread());
-        } catch (ReflectiveOperationException e) {
+        } catch (ReflectiveOperationException exception) {
             return false;
         }
     }
@@ -220,7 +221,7 @@ public class EngineeringController {
 
     @ExceptionHandler(IllegalArgumentException.class)
     @ResponseStatus(org.springframework.http.HttpStatus.BAD_REQUEST)
-    public Object invalid(IllegalArgumentException e) {
-        return Map.of("error", e.getMessage());
+    public Object invalid(IllegalArgumentException exception) {
+        return Map.of("error", exception.getMessage());
     }
 }

@@ -12,8 +12,9 @@ import org.springframework.core.env.Profiles;
 @Configuration
 public class LabConfiguration {
     @Bean
-    ProductCache productCache(@Value("${lab.cache.strategy}") String strategy, Environment env) {
-        if (strategy.equals("unsafe") && !env.acceptsProfiles(Profiles.of("lab")))
+    ProductCache productCache(
+            @Value("${lab.cache.strategy}") String strategy, Environment environment) {
+        if (strategy.equals("unsafe") && !environment.acceptsProfiles(Profiles.of("lab")))
             throw new IllegalStateException("unsafe cache requires the lab profile");
         return CacheFactory.create(strategy);
     }
@@ -25,8 +26,8 @@ public class LabConfiguration {
             @Value("${lab.cache.strategy}") String strategy,
             @Value("${lab.sync.strategy}") String sync,
             @Value("${lab.sync.batch-size}") int batchSize,
-            Environment env) {
-        if (sync.equals("watermark") && !env.acceptsProfiles(Profiles.of("lab")))
+            Environment environment) {
+        if (sync.equals("watermark") && !environment.acceptsProfiles(Profiles.of("lab")))
             throw new IllegalStateException("watermark sync requires the lab profile");
         return new RefreshCoordinator(store, cache, strategy, sync, batchSize);
     }

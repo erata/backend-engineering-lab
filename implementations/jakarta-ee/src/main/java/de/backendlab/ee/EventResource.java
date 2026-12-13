@@ -66,65 +66,67 @@ public class EventResource {
     @ApplicationScoped
     public static class PriceService {
         @Resource(lookup = "java:app/jdbc/LabDS")
-        DataSource ds;
+        DataSource dataSource;
 
         @Resource(lookup = "java:comp/DefaultManagedExecutorService")
         ManagedExecutorService executor;
 
         @Inject Event<PriceChanged> events;
-        @Inject Event<InlinePriceChanged> inline;
+        @Inject Event<InlinePriceChanged> inlineEvents;
         @Inject Auditor auditor;
 
         @Transactional
         public void change(long id, long cents, String mode, boolean rollback, boolean failAudit) {
-            try (Connection c = ds.getConnection()) {
-                try (var p =
-                        c.prepareStatement(
+            try (Connection connection = dataSource.getConnection()) {
+                try (var statement =
+                        connection.prepareStatement(
                                 "INSERT INTO lab_prices(product_id,cents) VALUES(?,?) ON DUPLICATE KEY UPDATE cents=VALUES(cents)")) {
-                    p.setLong(1, id);
-                    p.setLong(2, cents);
-                    p.executeUpdate();
+                    statement.setLong(1, id);
+                    statement.setLong(2, cents);
+                    statement.executeUpdate();
                 }
                 switch (mode) {
-                    case "direct" -> Auditor.insert(c, id, cents, failAudit);
+                    case "direct" -> Auditor.insert(connection, id, cents, failAudit);
                     case "event" -> events.fire(new PriceChanged(id, cents, failAudit));
-                    default -> inline.fire(new InlinePriceChanged(id, cents, failAudit));
+                    default -> inlineEvents.fire(new InlinePriceChanged(id, cents, failAudit));
                 }
-            } catch (SQLException e) {
-                throw new IllegalStateException(e);
+            } catch (SQLException exception) {
+                throw new IllegalStateException(exception);
             }
             if (rollback) throw new IllegalStateException("intentional rollback");
         }
 
-        void afterSuccess(@Observes(during = TransactionPhase.AFTER_SUCCESS) PriceChanged e) {
-            executor.execute(() -> auditor.audit(e.id(), e.cents(), e.fail()));
+        void afterSuccess(@Observes(during = TransactionPhase.AFTER_SUCCESS) PriceChanged event) {
+            executor.execute(() -> auditor.audit(event.id(), event.cents(), event.fail()));
         }
 
         void afterSuccessInline(
-                @Observes(during = TransactionPhase.AFTER_SUCCESS) InlinePriceChanged e) {
-            auditor.audit(e.id(), e.cents(), e.fail());
+                @Observes(during = TransactionPhase.AFTER_SUCCESS) InlinePriceChanged event) {
+            auditor.audit(event.id(), event.cents(), event.fail());
         }
 
         public Map<String, Object> state(long id) {
-            try (Connection c = ds.getConnection();
-                    var a =
-                            c.prepareStatement(
+            try (Connection connection = dataSource.getConnection();
+                    var auditCountQuery =
+                            connection.prepareStatement(
                                     "SELECT COUNT(*) FROM lab_price_audit WHERE product_id=?");
-                    var p = c.prepareStatement("SELECT cents FROM lab_prices WHERE product_id=?")) {
-                a.setLong(1, id);
-                p.setLong(1, id);
+                    var priceQuery =
+                            connection.prepareStatement(
+                                    "SELECT cents FROM lab_prices WHERE product_id=?")) {
+                auditCountQuery.setLong(1, id);
+                priceQuery.setLong(1, id);
                 long audits;
-                try (var rs = a.executeQuery()) {
-                    rs.next();
-                    audits = rs.getLong(1);
+                try (var resultSet = auditCountQuery.executeQuery()) {
+                    resultSet.next();
+                    audits = resultSet.getLong(1);
                 }
                 long cents = -1;
-                try (var rs = p.executeQuery()) {
-                    if (rs.next()) cents = rs.getLong(1);
+                try (var resultSet = priceQuery.executeQuery()) {
+                    if (resultSet.next()) cents = resultSet.getLong(1);
                 }
                 return Map.of("id", id, "auditCount", audits, "cents", cents);
-            } catch (SQLException e) {
-                throw new IllegalStateException(e);
+            } catch (SQLException exception) {
+                throw new IllegalStateException(exception);
             }
         }
     }
@@ -132,26 +134,27 @@ public class EventResource {
     @ApplicationScoped
     public static class Auditor {
         @Resource(lookup = "java:app/jdbc/LabDS")
-        DataSource ds;
+        DataSource dataSource;
 
         @Transactional(Transactional.TxType.REQUIRES_NEW)
         public void audit(long id, long cents, boolean fail) {
-            try (Connection c = ds.getConnection()) {
-                insert(c, id, cents, fail);
-            } catch (SQLException e) {
-                throw new IllegalStateException(e);
+            try (Connection connection = dataSource.getConnection()) {
+                insert(connection, id, cents, fail);
+            } catch (SQLException exception) {
+                throw new IllegalStateException(exception);
             }
         }
 
         /** fail simulates a failing side effect (Lab 07 handler-failure probe). */
-        static void insert(Connection c, long id, long cents, boolean fail) throws SQLException {
+        static void insert(Connection connection, long id, long cents, boolean fail)
+                throws SQLException {
             if (fail) throw new IllegalStateException("simulated audit failure");
-            try (var p =
-                    c.prepareStatement(
+            try (var statement =
+                    connection.prepareStatement(
                             "INSERT INTO lab_price_audit(product_id,cents) VALUES(?,?)")) {
-                p.setLong(1, id);
-                p.setLong(2, cents);
-                p.executeUpdate();
+                statement.setLong(1, id);
+                statement.setLong(2, cents);
+                statement.executeUpdate();
             }
         }
     }

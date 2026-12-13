@@ -38,8 +38,8 @@ public class EngineeringBenchmark {
     }
 
     @Benchmark
-    public Object cpu(CpuParams p) {
-        return Experiments.cpu(100000, 100, p.workers, pool);
+    public Object cpu(CpuParams params) {
+        return Experiments.cpu(100000, 100, params.workers, pool);
     }
 
     /**
@@ -53,7 +53,7 @@ public class EngineeringBenchmark {
     }
 
     @Benchmark
-    public Object reserve(ReserveParams p) {
-        return Experiments.reserve(p.mode, 1000, 2000, pool);
+    public Object reserve(ReserveParams params) {
+        return Experiments.reserve(params.mode, 1000, 2000, pool);
     }
 }

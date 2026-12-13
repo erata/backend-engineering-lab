@@ -14,7 +14,7 @@ public record ProductPage(int page, int size, long total, List<Product> items) {
         String term = Objects.requireNonNullElse(search, "").toLowerCase(Locale.ROOT);
         var sorted =
                 products.stream()
-                        .filter(p -> p.name().toLowerCase(Locale.ROOT).contains(term))
+                        .filter(product -> product.name().toLowerCase(Locale.ROOT).contains(term))
                         .sorted(Comparator.comparingLong(Product::id))
                         .toList();
         long offset = (long) (page - 1) * size;

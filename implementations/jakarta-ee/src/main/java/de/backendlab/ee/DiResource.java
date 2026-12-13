@@ -82,22 +82,22 @@ public class DiResource {
     @Path("ownership")
     public Object ownership(
             @DefaultValue("leak") @QueryParam("mode") String mode,
-            @DefaultValue("100") @QueryParam("n") int n) {
+            @DefaultValue("100") @QueryParam("n") int count) {
         lab();
-        if (n < 1 || n > 10000) throw new BadRequestException("n 1..10000");
-        long c0 = OwnedResource.CREATED.get(), d0 = OwnedResource.CLOSED.get();
+        if (count < 1 || count > 10000) throw new BadRequestException("n 1..10000");
+        long createdBefore = OwnedResource.CREATED.get(), closedBefore = OwnedResource.CLOSED.get();
         switch (mode) {
-            case "leak" -> owner.leak(n);
-            case "destroy" -> owner.destroy(n);
+            case "leak" -> owner.leak(count);
+            case "destroy" -> owner.destroy(count);
             default -> throw new BadRequestException("mode leak|destroy");
         }
         return Map.of(
                 "mode",
                 mode,
                 "created",
-                OwnedResource.CREATED.get() - c0,
+                OwnedResource.CREATED.get() - createdBefore,
                 "destroyed",
-                OwnedResource.CLOSED.get() - d0);
+                OwnedResource.CLOSED.get() - closedBefore);
     }
 
     /**
@@ -140,14 +140,14 @@ public class DiResource {
     public static class OwnerHolder {
         @Inject Instance<OwnedResource> resources;
 
-        public void leak(int n) {
-            for (int i = 0; i < n; i++) resources.get();
+        public void leak(int count) {
+            for (int iteration = 0; iteration < count; iteration++) resources.get();
         }
 
-        public void destroy(int n) {
-            for (int i = 0; i < n; i++) {
-                var r = resources.get();
-                resources.destroy(r);
+        public void destroy(int count) {
+            for (int iteration = 0; iteration < count; iteration++) {
+                var resource = resources.get();
+                resources.destroy(resource);
             }
         }
     }
@@ -166,8 +166,8 @@ public class DiResource {
                                 try {
                                     user.set("worker");
                                     return "ok: " + user.get();
-                                } catch (RuntimeException e) {
-                                    return e.getClass().getSimpleName();
+                                } catch (RuntimeException exception) {
+                                    return exception.getClass().getSimpleName();
                                 }
                             })
                     .join();
@@ -263,8 +263,8 @@ public class DiResource {
     public static class SingletonUserHolder implements UserHolder {
         private String user;
 
-        public void set(String u) {
-            user = u;
+        public void set(String user) {
+            this.user = user;
         }
 
         public String get() {
@@ -276,8 +276,8 @@ public class DiResource {
     public static class RequestUserHolder implements UserHolder {
         private String user;
 
-        public void set(String u) {
-            user = u;
+        public void set(String user) {
+            this.user = user;
         }
 
         public String get() {

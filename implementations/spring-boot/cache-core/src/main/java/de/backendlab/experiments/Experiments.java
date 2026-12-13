@@ -20,35 +20,36 @@ public final class Experiments {
         int[] unsafe = {stock};
         Runnable task =
                 () -> {
-                    boolean ok;
+                    boolean reserved;
                     switch (mode) {
                         case "unsafe":
-                            int n = unsafe[0];
+                            int available = unsafe[0];
                             Thread.yield();
-                            ok = n > 0;
-                            if (ok) unsafe[0] = n - 1;
+                            reserved = available > 0;
+                            if (reserved) unsafe[0] = available - 1;
                             break;
                         case "lock":
                             synchronized (lock) {
-                                ok = remaining.get() > 0;
-                                if (ok) remaining.decrementAndGet();
+                                reserved = remaining.get() > 0;
+                                if (reserved) remaining.decrementAndGet();
                             }
                             break;
                         case "atomic":
-                            int old;
+                            int current;
                             do {
-                                old = remaining.get();
-                                if (old <= 0) break;
-                            } while (!remaining.compareAndSet(old, old - 1));
-                            ok = old > 0;
+                                current = remaining.get();
+                                if (current <= 0) break;
+                            } while (!remaining.compareAndSet(current, current - 1));
+                            reserved = current > 0;
                             break;
                         default:
                             throw new IllegalArgumentException("mode");
                     }
-                    if (ok) accepted.incrementAndGet();
+                    if (reserved) accepted.incrementAndGet();
                 };
         var jobs = new ArrayList<CompletableFuture<Void>>();
-        for (int i = 0; i < requests; i++) jobs.add(CompletableFuture.runAsync(task, executor));
+        for (int requestIndex = 0; requestIndex < requests; requestIndex++)
+            jobs.add(CompletableFuture.runAsync(task, executor));
         CompletableFuture.allOf(jobs.toArray(CompletableFuture[]::new)).join();
         int left = mode.equals("unsafe") ? unsafe[0] : remaining.get();
         return Map.of(
@@ -61,14 +62,14 @@ public final class Experiments {
                         && left == Math.max(0, stock - requests));
     }
 
-    public static long work(int i, int rounds) {
-        long x = i + 1;
-        for (int j = 0; j < rounds; j++) {
-            x ^= x << 13;
-            x ^= x >>> 7;
-            x ^= x << 17;
+    public static long work(int seed, int rounds) {
+        long state = seed + 1;
+        for (int round = 0; round < rounds; round++) {
+            state ^= state << 13;
+            state ^= state >>> 7;
+            state ^= state << 17;
         }
-        return x;
+        return state;
     }
 
     public static Map<String, Object> cpu(int count, int rounds, int workers, Executor executor) {
@@ -80,21 +81,22 @@ public final class Experiments {
                 || workers > 32) throw new IllegalArgumentException("bounds");
         long start = System.nanoTime(), sum = 0;
         if (workers == 1) {
-            for (int i = 0; i < count; i++) sum += work(i, rounds);
+            for (int item = 0; item < count; item++) sum += work(item, rounds);
         } else {
             var jobs = new ArrayList<CompletableFuture<Long>>();
-            for (int k = 0; k < workers; k++) {
-                final int a = k;
+            for (int workerIndex = 0; workerIndex < workers; workerIndex++) {
+                final int firstItem = workerIndex;
                 jobs.add(
                         CompletableFuture.supplyAsync(
                                 () -> {
-                                    long s = 0;
-                                    for (int i = a; i < count; i += workers) s += work(i, rounds);
-                                    return s;
+                                    long partialSum = 0;
+                                    for (int item = firstItem; item < count; item += workers)
+                                        partialSum += work(item, rounds);
+                                    return partialSum;
                                 },
                                 executor));
             }
-            for (var j : jobs) sum += j.join();
+            for (var job : jobs) sum += job.join();
         }
         return Map.of(
                 "checksum",
@@ -108,62 +110,63 @@ public final class Experiments {
     public static CompletionStage<List<String>> io(
             HttpClient client, String url, String mode, Executor executor) {
         var paths = List.of("product", "inventory", "pricing");
-        Function<String, HttpRequest> req =
-                p ->
-                        HttpRequest.newBuilder(URI.create(url + "/" + p))
+        Function<String, HttpRequest> requestFor =
+                path ->
+                        HttpRequest.newBuilder(URI.create(url + "/" + path))
                                 .timeout(java.time.Duration.ofSeconds(5))
                                 .build();
-        Function<HttpResponse<String>, String> body =
-                x -> {
-                    if (x.statusCode() != 200)
-                        throw new IllegalStateException("upstream " + x.statusCode());
-                    return x.body();
+        Function<HttpResponse<String>, String> bodyOf =
+                response -> {
+                    if (response.statusCode() != 200)
+                        throw new IllegalStateException("upstream " + response.statusCode());
+                    return response.body();
                 };
         if (mode.equals("blocking")) {
             var result = new ArrayList<String>();
-            for (String p : paths)
+            for (String path : paths)
                 try {
                     result.add(
-                            body.apply(
+                            bodyOf.apply(
                                     client.send(
-                                            req.apply(p), HttpResponse.BodyHandlers.ofString())));
-                } catch (InterruptedException e) {
+                                            requestFor.apply(path),
+                                            HttpResponse.BodyHandlers.ofString())));
+                } catch (InterruptedException exception) {
                     Thread.currentThread().interrupt();
-                    throw new CompletionException(e);
-                } catch (java.io.IOException e) {
-                    throw new CompletionException(e);
+                    throw new CompletionException(exception);
+                } catch (java.io.IOException exception) {
+                    throw new CompletionException(exception);
                 }
             return CompletableFuture.completedFuture(result);
         }
         if (mode.equals("sequential-async")) {
-            CompletableFuture<List<String>> f =
+            CompletableFuture<List<String>> chain =
                     CompletableFuture.completedFuture(new ArrayList<>());
-            for (String p : paths)
-                f =
-                        f.thenCompose(
+            for (String path : paths)
+                chain =
+                        chain.thenCompose(
                                 list ->
                                         client.sendAsync(
-                                                        req.apply(p),
+                                                        requestFor.apply(path),
                                                         HttpResponse.BodyHandlers.ofString())
                                                 .thenApply(
-                                                        x -> {
-                                                            list.add(body.apply(x));
+                                                        response -> {
+                                                            list.add(bodyOf.apply(response));
                                                             return list;
                                                         }));
-            return f;
+            return chain;
         }
         if (!mode.equals("concurrent")) throw new IllegalArgumentException("mode");
         var jobs =
                 paths.stream()
                         .map(
-                                p ->
+                                path ->
                                         client.sendAsync(
-                                                        req.apply(p),
+                                                        requestFor.apply(path),
                                                         HttpResponse.BodyHandlers.ofString())
-                                                .thenApply(body))
+                                                .thenApply(bodyOf))
                         .toList();
         return CompletableFuture.allOf(jobs.toArray(CompletableFuture[]::new))
-                .thenApply(v -> jobs.stream().map(CompletableFuture::join).toList());
+                .thenApply(allDone -> jobs.stream().map(CompletableFuture::join).toList());
     }
 
     public static Map<String, Object> stampede(int requests, boolean single, Executor executor) {
@@ -177,13 +180,13 @@ public final class Experiments {
                     loads.incrementAndGet();
                     try {
                         Thread.sleep(20);
-                    } catch (InterruptedException e) {
+                    } catch (InterruptedException exception) {
                         Thread.currentThread().interrupt();
-                        throw new CompletionException(e);
+                        throw new CompletionException(exception);
                     }
                     cache.set("product");
                 };
-        for (int i = 0; i < requests; i++)
+        for (int requestIndex = 0; requestIndex < requests; requestIndex++)
             jobs.add(
                     CompletableFuture.runAsync(
                             () -> {
@@ -208,7 +211,7 @@ public final class Experiments {
                 peak = new AtomicInteger(),
                 rejected = new AtomicInteger();
         var jobs = new ArrayList<CompletableFuture<Void>>();
-        for (int i = 0; i < requests; i++)
+        for (int requestIndex = 0; requestIndex < requests; requestIndex++)
             jobs.add(
                     CompletableFuture.runAsync(
                             () -> {
@@ -224,9 +227,9 @@ public final class Experiments {
                                         active.decrementAndGet();
                                         gate.release();
                                     }
-                                } catch (InterruptedException e) {
+                                } catch (InterruptedException exception) {
                                     Thread.currentThread().interrupt();
-                                    throw new CompletionException(e);
+                                    throw new CompletionException(exception);
                                 }
                             },
                             executor));

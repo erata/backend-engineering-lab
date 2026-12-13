@@ -17,7 +17,7 @@ public class Catalog {
             CacheFactory.create(System.getenv().getOrDefault("LAB_CACHE_STRATEGY", "snapshot"));
     private ScheduledFuture<?> future;
     private boolean initialized;
-    private Watermark mark = Watermark.empty();
+    private Watermark watermark = Watermark.empty();
     private final String sync = System.getenv().getOrDefault("LAB_SYNC_STRATEGY", "journal");
 
     @Resource(lookup = "java:comp/DefaultManagedScheduledExecutorService")
@@ -35,13 +35,13 @@ public class Catalog {
         if (("unsafe".equals(System.getenv("LAB_CACHE_STRATEGY")) || sync.equals("watermark"))
                 && !"true".equals(System.getenv("LAB_ENABLED")))
             throw new IllegalStateException("unsafe requires lab mode");
-        try (var c = connect();
-                var s = c.createStatement()) {
-            s.execute(
+        try (var connection = connect();
+                var statement = connection.createStatement()) {
+            statement.execute(
                     "CREATE TABLE IF NOT EXISTS products(id BIGINT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(255) NOT NULL,last_updated_time DATETIME(6) NULL)");
-            try (var rs = s.executeQuery("SELECT COUNT(*) FROM products")) {
-                rs.next();
-                if (rs.getLong(1) == 0) seed(c);
+            try (var resultSet = statement.executeQuery("SELECT COUNT(*) FROM products")) {
+                resultSet.next();
+                if (resultSet.getLong(1) == 0) seed(connection);
             }
             refresh();
             future =
@@ -49,167 +49,173 @@ public class Catalog {
                             () -> {
                                 try {
                                     refresh();
-                                } catch (Exception e) {
-                                    System.err.println(e);
+                                } catch (Exception exception) {
+                                    System.err.println(exception);
                                 }
                             },
                             10,
                             10,
                             TimeUnit.SECONDS);
-        } catch (SQLException e) {
-            throw new IllegalStateException(e);
+        } catch (SQLException exception) {
+            throw new IllegalStateException(exception);
         }
     }
 
-    private void seed(Connection c) throws SQLException {
-        c.setAutoCommit(false);
-        try (var p = c.prepareStatement("INSERT INTO products(id,name) VALUES(?,?)")) {
-            for (int i = 1; i <= 100000; i++) {
-                p.setInt(1, i);
-                p.setString(2, "Product " + i);
-                p.addBatch();
-                if (i % 1000 == 0) p.executeBatch();
+    private void seed(Connection connection) throws SQLException {
+        connection.setAutoCommit(false);
+        try (var statement =
+                connection.prepareStatement("INSERT INTO products(id,name) VALUES(?,?)")) {
+            for (int productId = 1; productId <= 100000; productId++) {
+                statement.setInt(1, productId);
+                statement.setString(2, "Product " + productId);
+                statement.addBatch();
+                if (productId % 1000 == 0) statement.executeBatch();
             }
-            c.commit();
-        } catch (SQLException e) {
-            c.rollback();
-            throw e;
+            connection.commit();
+        } catch (SQLException exception) {
+            connection.rollback();
+            throw exception;
         } finally {
-            c.setAutoCommit(true);
+            connection.setAutoCommit(true);
         }
     }
 
-    private List<Product> rows(PreparedStatement p) throws SQLException {
-        try (var rs = p.executeQuery()) {
+    private List<Product> rows(PreparedStatement statement) throws SQLException {
+        try (var resultSet = statement.executeQuery()) {
             var list = new ArrayList<Product>();
-            while (rs.next()) {
-                var t = rs.getObject(3, LocalDateTime.class);
+            while (resultSet.next()) {
+                var lastUpdated = resultSet.getObject(3, LocalDateTime.class);
                 list.add(
                         new Product(
-                                rs.getLong(1),
-                                rs.getString(2),
-                                t == null ? null : t.toInstant(ZoneOffset.UTC)));
+                                resultSet.getLong(1),
+                                resultSet.getString(2),
+                                lastUpdated == null
+                                        ? null
+                                        : lastUpdated.toInstant(ZoneOffset.UTC)));
             }
             return list;
         }
     }
 
     public synchronized void refresh() {
-        try (var c = connect()) {
-            c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
-            c.setAutoCommit(false);
+        try (var connection = connect()) {
+            connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+            connection.setAutoCommit(false);
             try {
                 if (!initialized || sync.equals("full")) {
-                    try (var p =
-                            c.prepareStatement("SELECT id,name,last_updated_time FROM products")) {
-                        var all = rows(p);
+                    try (var statement =
+                            connection.prepareStatement(
+                                    "SELECT id,name,last_updated_time FROM products")) {
+                        var all = rows(statement);
                         cache.replaceAll(all);
-                        mark = Watermark.empty().advance(all);
+                        watermark = Watermark.empty().advance(all);
                     }
                     if (sync.equals("journal")) {
-                        var seen = journal(c, false);
-                        ack(c, seen.keySet());
+                        var seen = journal(connection, false);
+                        ack(connection, seen.keySet());
                     }
                 } else if (sync.equals("watermark")) {
-                    try (var p =
-                            c.prepareStatement(
+                    try (var statement =
+                            connection.prepareStatement(
                                     "SELECT id,name,last_updated_time FROM products WHERE id>? OR last_updated_time>=?")) {
-                        p.setLong(1, mark.id());
-                        p.setObject(2, LocalDateTime.ofInstant(mark.timestamp(), ZoneOffset.UTC));
-                        var changes = rows(p);
+                        statement.setLong(1, watermark.id());
+                        statement.setObject(
+                                2, LocalDateTime.ofInstant(watermark.timestamp(), ZoneOffset.UTC));
+                        var changes = rows(statement);
                         cache.apply(Changes.upsert(changes));
-                        mark = mark.advance(changes);
+                        watermark = watermark.advance(changes);
                     }
                 } else if (sync.equals("journal")) {
-                    var events = journal(c, true);
+                    var events = journal(connection, true);
                     var ids = new HashSet<>(events.values());
                     var upserts = new ArrayList<Product>();
                     var deletes = new HashSet<Long>();
-                    try (var p =
-                            c.prepareStatement(
+                    try (var statement =
+                            connection.prepareStatement(
                                     "SELECT id,name,last_updated_time FROM products WHERE id=?")) {
                         for (long id : ids) {
-                            p.setLong(1, id);
-                            var found = rows(p);
+                            statement.setLong(1, id);
+                            var found = rows(statement);
                             if (found.isEmpty()) deletes.add(id);
                             else upserts.add(found.get(0));
                         }
                     }
                     cache.apply(new Changes(upserts, deletes));
-                    ack(c, events.keySet());
+                    ack(connection, events.keySet());
                 } else throw new IllegalArgumentException("sync strategy");
-                c.commit();
+                connection.commit();
                 initialized = true;
-            } catch (Exception e) {
-                c.rollback();
-                throw e;
+            } catch (Exception exception) {
+                connection.rollback();
+                throw exception;
             }
-        } catch (SQLException e) {
-            throw new IllegalStateException(e);
+        } catch (SQLException exception) {
+            throw new IllegalStateException(exception);
         }
     }
 
-    private Map<Long, Long> journal(Connection c, boolean bounded) throws SQLException {
+    private Map<Long, Long> journal(Connection connection, boolean bounded) throws SQLException {
         var result = new LinkedHashMap<Long, Long>();
-        try (var p =
-                        c.prepareStatement(
+        try (var statement =
+                        connection.prepareStatement(
                                 "SELECT change_id,product_id FROM product_changes ORDER BY change_id"
                                         + (bounded ? " LIMIT 1000" : ""));
-                var rs = p.executeQuery()) {
-            while (rs.next()) result.put(rs.getLong(1), rs.getLong(2));
+                var resultSet = statement.executeQuery()) {
+            while (resultSet.next()) result.put(resultSet.getLong(1), resultSet.getLong(2));
         }
         return result;
     }
 
-    private void ack(Connection c, Collection<Long> ids) throws SQLException {
-        try (var p = c.prepareStatement("DELETE FROM product_changes WHERE change_id=?")) {
-            int n = 0;
+    private void ack(Connection connection, Collection<Long> ids) throws SQLException {
+        try (var statement =
+                connection.prepareStatement("DELETE FROM product_changes WHERE change_id=?")) {
+            int batched = 0;
             for (long id : ids) {
-                p.setLong(1, id);
-                p.addBatch();
-                if (++n % 1000 == 0) p.executeBatch();
+                statement.setLong(1, id);
+                statement.addBatch();
+                if (++batched % 1000 == 0) statement.executeBatch();
             }
-            p.executeBatch();
+            statement.executeBatch();
         }
     }
 
     public long create(String name) {
-        try (var c = connect();
-                var p =
-                        c.prepareStatement(
+        try (var connection = connect();
+                var statement =
+                        connection.prepareStatement(
                                 "INSERT INTO products(name,last_updated_time) VALUES(?,NULL)",
                                 Statement.RETURN_GENERATED_KEYS)) {
-            p.setString(1, name);
-            p.executeUpdate();
-            try (var keys = p.getGeneratedKeys()) {
+            statement.setString(1, name);
+            statement.executeUpdate();
+            try (var keys = statement.getGeneratedKeys()) {
                 keys.next();
                 return keys.getLong(1);
             }
-        } catch (SQLException e) {
-            throw new IllegalStateException(e);
+        } catch (SQLException exception) {
+            throw new IllegalStateException(exception);
         }
     }
 
     public boolean rename(long id, String name) {
-        try (var c = connect();
-                var p =
-                        c.prepareStatement(
+        try (var connection = connect();
+                var statement =
+                        connection.prepareStatement(
                                 "UPDATE products SET name=?,last_updated_time=UTC_TIMESTAMP(6) WHERE id=?")) {
-            p.setString(1, name);
-            p.setLong(2, id);
-            return p.executeUpdate() > 0;
-        } catch (SQLException e) {
-            throw new IllegalStateException(e);
+            statement.setString(1, name);
+            statement.setLong(2, id);
+            return statement.executeUpdate() > 0;
+        } catch (SQLException exception) {
+            throw new IllegalStateException(exception);
         }
     }
 
     public boolean delete(long id) {
-        try (var c = connect();
-                var p = c.prepareStatement("DELETE FROM products WHERE id=?")) {
-            p.setLong(1, id);
-            return p.executeUpdate() > 0;
-        } catch (SQLException e) {
-            throw new IllegalStateException(e);
+        try (var connection = connect();
+                var statement = connection.prepareStatement("DELETE FROM products WHERE id=?")) {
+            statement.setLong(1, id);
+            return statement.executeUpdate() > 0;
+        } catch (SQLException exception) {
+            throw new IllegalStateException(exception);
         }
     }
 

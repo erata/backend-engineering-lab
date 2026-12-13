@@ -15,8 +15,8 @@ public interface ProductCache {
 
     static Map<Long, Product> index(Collection<Product> products) {
         var result = new HashMap<Long, Product>();
-        for (var p : products)
-            if (result.put(p.id(), p) != null)
+        for (var product : products)
+            if (result.put(product.id(), product) != null)
                 throw new IllegalArgumentException("duplicate product ID");
         return result;
     }

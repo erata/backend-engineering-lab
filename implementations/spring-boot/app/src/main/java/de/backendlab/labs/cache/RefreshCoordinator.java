@@ -92,16 +92,16 @@ public final class RefreshCoordinator {
     }
 
     public Status status() {
-        var s = state;
+        var current = state;
         return new Status(
-                s.ready(),
+                current.ready(),
                 strategy,
                 sync,
                 cache.size(),
-                s.lastSuccess(),
-                s.durationMillis(),
-                s.changes(),
-                s.lastError());
+                current.lastSuccess(),
+                current.durationMillis(),
+                current.changes(),
+                current.lastError());
     }
 
     public RefreshResult refresh() {
@@ -117,16 +117,16 @@ public final class RefreshCoordinator {
             int changed = sync.equals("journal") ? refreshJournal() : refreshWatermark();
             state = new State(true, Instant.now(), elapsed(started), changed, null);
             return new RefreshResult(true, changed, "completed");
-        } catch (RuntimeException e) {
-            var prev = state;
+        } catch (RuntimeException exception) {
+            var previous = state;
             state =
                     new State(
-                            prev.ready(),
-                            prev.lastSuccess(),
+                            previous.ready(),
+                            previous.lastSuccess(),
                             elapsed(started),
-                            prev.changes(),
-                            e.getClass().getSimpleName());
-            throw e;
+                            previous.changes(),
+                            exception.getClass().getSimpleName());
+            throw exception;
         } finally {
             writer.unlock();
         }

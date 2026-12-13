@@ -129,8 +129,8 @@ public class DiController {
     public static class SingletonUserHolder implements UserHolder {
         private String user;
 
-        public void set(String u) {
-            user = u;
+        public void set(String user) {
+            this.user = user;
         }
 
         public String get() {
@@ -144,8 +144,8 @@ public class DiController {
     public static class RequestUserHolder implements UserHolder {
         private String user;
 
-        public void set(String u) {
-            user = u;
+        public void set(String user) {
+            this.user = user;
         }
 
         public String get() {
@@ -198,14 +198,14 @@ public class DiController {
     @GetMapping("/ownership")
     public Object ownership(
             @RequestParam(defaultValue = "container") String mode,
-            @RequestParam(defaultValue = "100") int n) {
-        if (n < 1 || n > 10000) throw new IllegalArgumentException("n 1..10000");
-        long c0 = OwnedResource.CREATED.get(), d0 = OwnedResource.CLOSED.get();
-        for (int i = 0; i < n; i++) {
+            @RequestParam(name = "n", defaultValue = "100") int count) {
+        if (count < 1 || count > 10000) throw new IllegalArgumentException("n 1..10000");
+        long createdBefore = OwnedResource.CREATED.get(), closedBefore = OwnedResource.CLOSED.get();
+        for (int iteration = 0; iteration < count; iteration++) {
             switch (mode) {
                 case "container" -> ownedProvider.getObject();
                 case "caller" -> {
-                    try (var r = ownedProvider.getObject()) {
+                    try (var resource = ownedProvider.getObject()) {
                         /* use */
                     }
                 }
@@ -216,9 +216,9 @@ public class DiController {
                 "mode",
                 mode,
                 "created",
-                OwnedResource.CREATED.get() - c0,
+                OwnedResource.CREATED.get() - createdBefore,
                 "closed",
-                OwnedResource.CLOSED.get() - d0);
+                OwnedResource.CLOSED.get() - closedBefore);
     }
 
     @Autowired private ObjectProvider<OwnedResource> ownedProvider;
@@ -244,7 +244,7 @@ public class DiController {
 
     @ExceptionHandler(IllegalArgumentException.class)
     @ResponseStatus(org.springframework.http.HttpStatus.BAD_REQUEST)
-    public Object invalid(IllegalArgumentException e) {
-        return Map.of("error", String.valueOf(e.getMessage()));
+    public Object invalid(IllegalArgumentException exception) {
+        return Map.of("error", String.valueOf(exception.getMessage()));
     }
 }

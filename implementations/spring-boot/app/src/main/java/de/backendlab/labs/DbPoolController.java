@@ -38,33 +38,34 @@ public class DbPoolController {
         if (size != 5 && size != 20) throw new IllegalArgumentException("pool 5|20");
         return pools.computeIfAbsent(
                 size,
-                s -> {
-                    var c = new HikariConfig();
-                    c.setJdbcUrl(url);
-                    c.setUsername(user);
-                    c.setPassword(password);
-                    c.setMaximumPoolSize(s);
-                    c.setMinimumIdle(s);
-                    c.setConnectionTimeout(1000);
-                    c.setPoolName("lab-pool-" + s);
-                    return new HikariDataSource(c);
+                poolSize -> {
+                    var config = new HikariConfig();
+                    config.setJdbcUrl(url);
+                    config.setUsername(user);
+                    config.setPassword(password);
+                    config.setMaximumPoolSize(poolSize);
+                    config.setMinimumIdle(poolSize);
+                    config.setConnectionTimeout(1000);
+                    config.setPoolName("lab-pool-" + poolSize);
+                    return new HikariDataSource(config);
                 });
     }
 
     @GetMapping("/db")
     public ResponseEntity<Map<String, Object>> db(
-            @RequestParam(defaultValue = "5") int pool, @RequestParam(defaultValue = "30") int ms)
+            @RequestParam(name = "pool", defaultValue = "5") int pool,
+            @RequestParam(name = "ms", defaultValue = "30") int sleepMillis)
             throws SQLException {
-        if (ms < 1 || ms > 1000) throw new IllegalArgumentException("ms 1..1000");
-        var ds = pool(pool);
-        long t0 = System.nanoTime();
-        try (Connection c = ds.getConnection()) {
-            double waitMs = (System.nanoTime() - t0) / 1e6;
-            try (var st = c.prepareStatement("SELECT SLEEP(?)")) {
-                st.setDouble(1, ms / 1000.0);
-                st.execute();
+        if (sleepMillis < 1 || sleepMillis > 1000) throw new IllegalArgumentException("ms 1..1000");
+        var dataSource = pool(pool);
+        long acquireStart = System.nanoTime();
+        try (Connection connection = dataSource.getConnection()) {
+            double waitMs = (System.nanoTime() - acquireStart) / 1e6;
+            try (var statement = connection.prepareStatement("SELECT SLEEP(?)")) {
+                statement.setDouble(1, sleepMillis / 1000.0);
+                statement.execute();
             }
-            var mx = ds.getHikariPoolMXBean();
+            var poolMetrics = dataSource.getHikariPoolMXBean();
             return ResponseEntity.ok(
                     Map.of(
                             "pool",
@@ -72,10 +73,10 @@ public class DbPoolController {
                             "waitMs",
                             waitMs,
                             "active",
-                            mx.getActiveConnections(),
+                            poolMetrics.getActiveConnections(),
                             "waiting",
-                            mx.getThreadsAwaitingConnection()));
-        } catch (SQLTransientConnectionException e) {
+                            poolMetrics.getThreadsAwaitingConnection()));
+        } catch (SQLTransientConnectionException exception) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(Map.of("pool", pool, "error", "no connection within 1 s"));
         }
@@ -83,8 +84,8 @@ public class DbPoolController {
 
     @ExceptionHandler(IllegalArgumentException.class)
     @ResponseStatus(HttpStatus.BAD_REQUEST)
-    public Object invalid(IllegalArgumentException e) {
-        return Map.of("error", String.valueOf(e.getMessage()));
+    public Object invalid(IllegalArgumentException exception) {
+        return Map.of("error", String.valueOf(exception.getMessage()));
     }
 
     @PreDestroy

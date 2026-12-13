@@ -96,26 +96,26 @@ class CatalogIT {
         var baseline = new SnapshotCache();
         var initial = store.all();
         baseline.replaceAll(initial);
-        var mark = Watermark.empty().advance(initial);
-        long lower = 200001, higher = 200002;
-        try (Connection slow = dataSource.getConnection();
-                Connection fast = dataSource.getConnection()) {
-            slow.setAutoCommit(false);
-            insert(slow, lower, "Late null insert");
-            insert(fast, higher, "Early null insert");
-            var first = store.after(mark);
-            baseline.apply(Changes.upsert(first));
-            mark = mark.advance(first);
+        var watermark = Watermark.empty().advance(initial);
+        long lowerId = 200001, higherId = 200002;
+        try (Connection slowConnection = dataSource.getConnection();
+                Connection fastConnection = dataSource.getConnection()) {
+            slowConnection.setAutoCommit(false);
+            insert(slowConnection, lowerId, "Late null insert");
+            insert(fastConnection, higherId, "Early null insert");
+            var firstBatch = store.after(watermark);
+            baseline.apply(Changes.upsert(firstBatch));
+            watermark = watermark.advance(firstBatch);
             journal.refresh();
-            assertTrue(cache.get(higher).isPresent());
-            assertTrue(cache.get(lower).isEmpty());
-            slow.commit();
-            var second = store.after(mark);
-            baseline.apply(Changes.upsert(second));
-            assertTrue(baseline.get(higher).isPresent());
-            assertTrue(baseline.get(lower).isEmpty(), "ID watermark misses late commit");
+            assertTrue(cache.get(higherId).isPresent());
+            assertTrue(cache.get(lowerId).isEmpty());
+            slowConnection.commit();
+            var secondBatch = store.after(watermark);
+            baseline.apply(Changes.upsert(secondBatch));
+            assertTrue(baseline.get(higherId).isPresent());
+            assertTrue(baseline.get(lowerId).isEmpty(), "ID watermark misses late commit");
             journal.refresh();
-            assertEquals("Late null insert", cache.get(lower).orElseThrow().name());
+            assertEquals("Late null insert", cache.get(lowerId).orElseThrow().name());
         }
         try (Connection rolledBack = dataSource.getConnection()) {
             rolledBack.setAutoCommit(false);
@@ -139,7 +139,7 @@ class CatalogIT {
 
     private HttpResponse<String> send(HttpClient client, String method, String path, String body)
             throws Exception {
-        var req =
+        var request =
                 HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
                         .timeout(Duration.ofSeconds(20))
                         .header("Content-Type", "application/json")
@@ -149,6 +149,6 @@ class CatalogIT {
                                         ? HttpRequest.BodyPublishers.noBody()
                                         : HttpRequest.BodyPublishers.ofString(body))
                         .build();
-        return client.send(req, HttpResponse.BodyHandlers.ofString());
+        return client.send(request, HttpResponse.BodyHandlers.ofString());
     }
 }

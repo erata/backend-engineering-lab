@@ -12,10 +12,10 @@ public record Watermark(long id, Instant timestamp) {
     public Watermark advance(Collection<Product> products) {
         long nextId = id;
         Instant nextTime = timestamp;
-        for (var p : products) {
-            nextId = Math.max(nextId, p.id());
-            if (p.lastUpdatedTime() != null && p.lastUpdatedTime().isAfter(nextTime))
-                nextTime = p.lastUpdatedTime();
+        for (var product : products) {
+            nextId = Math.max(nextId, product.id());
+            if (product.lastUpdatedTime() != null && product.lastUpdatedTime().isAfter(nextTime))
+                nextTime = product.lastUpdatedTime();
         }
         return new Watermark(nextId, nextTime);
     }

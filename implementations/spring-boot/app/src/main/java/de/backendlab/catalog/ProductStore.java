@@ -28,27 +28,27 @@ import java.util.function.Supplier;
 @Repository
 public class ProductStore {
     private final JdbcTemplate jdbc;
-    private final NamedParameterJdbcTemplate named;
-    private final TransactionTemplate tx;
+    private final NamedParameterJdbcTemplate namedJdbc;
+    private final TransactionTemplate transactionTemplate;
 
     private static final RowMapper<Product> MAPPER =
-            (rs, rowNumber) -> {
-                var time = rs.getObject("last_updated_time", LocalDateTime.class);
+            (resultSet, rowNumber) -> {
+                var lastUpdatedTime = resultSet.getObject("last_updated_time", LocalDateTime.class);
                 return new Product(
-                        rs.getLong("id"),
-                        rs.getString("name"),
-                        time == null ? null : time.toInstant(ZoneOffset.UTC));
+                        resultSet.getLong("id"),
+                        resultSet.getString("name"),
+                        lastUpdatedTime == null ? null : lastUpdatedTime.toInstant(ZoneOffset.UTC));
             };
 
-    public ProductStore(JdbcTemplate jdbc, PlatformTransactionManager manager) {
+    public ProductStore(JdbcTemplate jdbc, PlatformTransactionManager transactionManager) {
         this.jdbc = jdbc;
-        this.named = new NamedParameterJdbcTemplate(jdbc);
-        this.tx = new TransactionTemplate(manager);
-        tx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        this.namedJdbc = new NamedParameterJdbcTemplate(jdbc);
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+        transactionTemplate.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     }
 
     public <T> T transaction(Supplier<T> work) {
-        return tx.execute(status -> work.get());
+        return transactionTemplate.execute(status -> work.get());
     }
 
     public void seedOnce(int count) {
@@ -67,9 +67,9 @@ public class ProductStore {
                                 "INSERT INTO products(id,name,last_updated_time) VALUES(?,?,NULL)",
                                 products,
                                 1000,
-                                (ps, p) -> {
-                                    ps.setLong(1, p.id());
-                                    ps.setString(2, p.name());
+                                (statement, product) -> {
+                                    statement.setLong(1, product.id());
+                                    statement.setString(2, product.name());
                                 });
                     }
                     jdbc.update("INSERT INTO lab_seed_state(id) VALUES(1)");
@@ -81,7 +81,7 @@ public class ProductStore {
         return jdbc.query("SELECT id,name,last_updated_time FROM products ORDER BY id", MAPPER);
     }
 
-    public List<Product> after(Watermark mark) {
+    public List<Product> after(Watermark watermark) {
         return jdbc.query(
                 """
                 SELECT id,name,last_updated_time FROM products
@@ -89,8 +89,8 @@ public class ProductStore {
                 ORDER BY id
                 """,
                 MAPPER,
-                mark.id(),
-                LocalDateTime.ofInstant(mark.timestamp(), ZoneOffset.UTC));
+                watermark.id(),
+                LocalDateTime.ofInstant(watermark.timestamp(), ZoneOffset.UTC));
     }
 
     public record JournalEntry(long changeId, long productId) {}
@@ -98,7 +98,8 @@ public class ProductStore {
     public List<JournalEntry> pending(int limit) {
         return jdbc.query(
                 "SELECT change_id,product_id FROM product_changes ORDER BY change_id LIMIT ?",
-                (rs, n) -> new JournalEntry(rs.getLong(1), rs.getLong(2)),
+                (resultSet, rowNumber) ->
+                        new JournalEntry(resultSet.getLong(1), resultSet.getLong(2)),
                 limit);
     }
 
@@ -113,21 +114,21 @@ public class ProductStore {
             return new Changes(List.of(), Set.of());
         }
         var ids = new HashSet<Long>();
-        events.forEach(e -> ids.add(e.productId()));
+        events.forEach(entry -> ids.add(entry.productId()));
         var rows =
-                named.query(
+                namedJdbc.query(
                         "SELECT id,name,last_updated_time FROM products WHERE id IN (:ids)",
                         Map.of("ids", ids),
                         MAPPER);
         var deleted = new HashSet<>(ids);
-        rows.forEach(p -> deleted.remove(p.id()));
+        rows.forEach(product -> deleted.remove(product.id()));
         return new Changes(rows, deleted);
     }
 
     public void acknowledge(List<Long> ids) {
         // Bound the SQL statement size, while retaining the caller's transaction.
         for (int start = 0; start < ids.size(); start += 1000) {
-            named.update(
+            namedJdbc.update(
                     "DELETE FROM product_changes WHERE change_id IN (:ids)",
                     Map.of("ids", ids.subList(start, Math.min(start + 1000, ids.size()))));
         }

@@ -18,19 +18,19 @@ class RaceConditionTest {
         try (var pool = Executors.newFixedThreadPool(2)) {
             Callable<Void> task =
                     () -> {
-                        int old = unsafe[0];
+                        int valueBeforeWrite = unsafe[0];
                         barrier.await(5, TimeUnit.SECONDS);
-                        unsafe[0] = old + 1;
+                        unsafe[0] = valueBeforeWrite + 1;
                         atomic.incrementAndGet();
                         synchronized (lock) {
                             locked[0]++;
                         }
                         return null;
                     };
-            var a = pool.submit(task);
-            var b = pool.submit(task);
-            a.get(5, TimeUnit.SECONDS);
-            b.get(5, TimeUnit.SECONDS);
+            var firstTask = pool.submit(task);
+            var secondTask = pool.submit(task);
+            firstTask.get(5, TimeUnit.SECONDS);
+            secondTask.get(5, TimeUnit.SECONDS);
         }
         assertEquals(1, unsafe[0], "both readers saw 0 before writing");
         assertEquals(2, atomic.get());

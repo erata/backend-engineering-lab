@@ -8,8 +8,8 @@ public record Changes(List<Product> upserts, Set<Long> deletes) {
         upserts = List.copyOf(upserts);
         deletes = Set.copyOf(deletes);
         var ids = new HashSet<Long>();
-        for (var p : upserts)
-            if (!ids.add(p.id()) || deletes.contains(p.id()))
+        for (var product : upserts)
+            if (!ids.add(product.id()) || deletes.contains(product.id()))
                 throw new IllegalArgumentException("conflicting change IDs");
     }
 
@@ -23,6 +23,6 @@ public record Changes(List<Product> upserts, Set<Long> deletes) {
 
     public void applyTo(Map<Long, Product> map) {
         deletes.forEach(map::remove);
-        upserts.forEach(p -> map.put(p.id(), p));
+        upserts.forEach(product -> map.put(product.id(), product));
     }
 }

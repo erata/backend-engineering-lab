@@ -44,22 +44,22 @@ public class CacheBenchmark {
         public int count;
 
         ProductCache cache;
-        Changes a, b;
+        Changes batchA, batchB;
         boolean toggle;
 
         @Setup(Level.Trial)
         public void setup() {
             cache = CacheFactory.create(strategy);
             cache.replaceAll(ProductGenerator.generate(count));
-            a =
+            batchA =
                     Changes.upsert(
                             java.util.stream.LongStream.rangeClosed(1, 16)
-                                    .mapToObj(i -> new Product(i, "A" + i, null))
+                                    .mapToObj(id -> new Product(id, "A" + id, null))
                                     .toList());
-            b =
+            batchB =
                     Changes.upsert(
                             java.util.stream.LongStream.rangeClosed(1, 16)
-                                    .mapToObj(i -> new Product(i, "B" + i, null))
+                                    .mapToObj(id -> new Product(id, "B" + id, null))
                                     .toList());
         }
     }
@@ -71,9 +71,10 @@ public class CacheBenchmark {
 
         @Setup(Level.Trial)
         public void setup() {
-            var rng = new SplittableRandom(1234567);
+            var random = new SplittableRandom(1234567);
             values = new long[4096];
-            for (int i = 0; i < values.length; i++) values[i] = rng.nextLong() & Long.MAX_VALUE;
+            for (int slot = 0; slot < values.length; slot++)
+                values[slot] = random.nextLong() & Long.MAX_VALUE;
         }
 
         long next(int count) {
@@ -98,7 +99,7 @@ public class CacheBenchmark {
     @Group("mixed")
     @GroupThreads(1)
     public void writer(MixedState state) {
-        state.cache.apply(state.toggle ? state.a : state.b);
+        state.cache.apply(state.toggle ? state.batchA : state.batchB);
         state.toggle = !state.toggle;
     }
 }
