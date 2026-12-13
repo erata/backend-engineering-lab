@@ -32,38 +32,41 @@ PROJECT = ROOT.name
 NETWORK = f'{PROJECT}_default'
 K6_IMAGE = 'grafana/k6:1.3.0'
 BACKENDS = {  # service, host port env, host port, compose profile; second instance for the Redis experiments (Lab 08)
-    'spring':  dict(service='app',     port_env='LAB_PORT',     port=18080, profile=None,      second='app2',     port2_env='LAB_PORT2',     port2=18083),
+    'spring': dict(service='app', port_env='LAB_PORT', port=18080, profile=None, second='app2', port2_env='LAB_PORT2', port2=18083),
     'jakarta': dict(service='jakarta', port_env='JAKARTA_PORT', port=18081, profile='jakarta', second='jakarta2', port2_env='JAKARTA_PORT2', port2=18084),
-    'dotnet':  dict(service='dotnet',  port_env='DOTNET_PORT',  port=18082, profile='dotnet',  second='dotnet2',  port2_env='DOTNET_PORT2',  port2=18085),
+    'dotnet': dict(service='dotnet', port_env='DOTNET_PORT', port=18082, profile='dotnet', second='dotnet2', port2_env='DOTNET_PORT2', port2=18085),
 }
-PORT2 = {b['port']: b['port2'] for b in BACKENDS.values()}
+PORT2 = {backend['port']: backend['port2'] for backend in BACKENDS.values()}
 
 # ---- experiment catalogue ------------------------------------------------------------------------
-def k6(id, lab, path, rate, method='GET', duration='30s', vus=100, max_vus=1000, note=''):
-    return dict(kind='k6', id=id, lab=lab, path=path, rate=rate, method=method, duration=duration, vus=vus, max_vus=max_vus, note=note)
+def k6(experiment_id, lab, path, rate, method='GET', duration='30s', vus=100, max_vus=1000, note=''):
+    return dict(kind='k6', id=experiment_id, lab=lab, path=path, rate=rate, method=method, duration=duration, vus=vus, max_vus=max_vus, note=note)
+
 
 CATALOG = [k6('catalog-get', '01', '/api/products/42', 2000, vus=200),
            k6('catalog-page', '01', '/api/products?page=500&size=20', 50)]
-IO = [k6(f'io-{m}', '03', f'/lab/io/{m}', 50) for m in ('blocking', 'sequential-async', 'concurrent')]
+IO = [k6(f'io-{io_mode}', '03', f'/lab/io/{io_mode}', 50) for io_mode in ('blocking', 'sequential-async', 'concurrent')]
 SATURATION = [k6('io-blocking-400rps', '04', '/lab/io/blocking', 400, vus=400, max_vus=3000,
                  note='0.6 s blocking upstream chain; needs ~240 requests in flight')]
-DI = [k6(f'di-{m}', '06', f'/lab/di/instances?mode={m}', 50) for m in ('request', 'shared')]
-EVENTS = [k6(f'events-{m}', '07', f'/lab/events/price-change?mode={m}&id=7&cents=999', 200, method='POST') for m in ('direct', 'event')]
-RESERVE = [k6(f'reserve-{m}', '02', f'/lab/concurrency/reserve?mode={m}&stock=1000&requests=2000', 50, method='POST') for m in ('atomic', 'lock')]
+DI = [k6(f'di-{scope_mode}', '06', f'/lab/di/instances?mode={scope_mode}', 50) for scope_mode in ('request', 'shared')]
+EVENTS = [k6(f'events-{event_mode}', '07', f'/lab/events/price-change?mode={event_mode}&id=7&cents=999', 200, method='POST') for event_mode in ('direct', 'event')]
+RESERVE = [k6(f'reserve-{reserve_mode}', '02', f'/lab/concurrency/reserve?mode={reserve_mode}&stock=1000&requests=2000', 50, method='POST') for reserve_mode in ('atomic', 'lock')]
 # Saturation runs last: an overloaded server keeps draining its queue after k6 stops and would contaminate later rows.
 FULL = CATALOG + IO + DI + EVENTS + RESERVE + SATURATION
 
-DBPOOL = [k6(f'dbpool-{p}-{r}rps', '08', f'/lab/resources/db?pool={p}&ms=30', r, vus=100, max_vus=1500,
-             note=f'real pool of {p}, 30 ms per connection: capacity ~{p * 1000 // 30} req/s') for p in (5, 20) for r in (100, 300)]
+DBPOOL = [k6(f'dbpool-{pool_size}-{target_rps}rps', '08', f'/lab/resources/db?pool={pool_size}&ms=30', target_rps, vus=100, max_vus=1500,
+             note=f'real pool of {pool_size}, 30 ms per connection: capacity ~{pool_size * 1000 // 30} req/s') for pool_size in (5, 20) for target_rps in (100, 300)]
 EVENTS_INLINE = [k6('events-event-inline', '07', '/lab/events/price-change?mode=event-inline&id=7&cents=999', 200, method='POST', duration='20s',
                     note='Spring: pool deadlock; Jakarta: compare JTA behaviour')]
-JAKARTA_VT = [k6(f'io-blocking-async-{x}-400rps', '04', f'/lab/io/blocking-async?executor={x}', 400, vus=400, max_vus=3000,
-                 note='blocking chain on a managed executor, JAX-RS async response') for x in ('virtual', 'default')]
+JAKARTA_VT = [k6(f'io-blocking-async-{executor_name}-400rps', '04', f'/lab/io/blocking-async?executor={executor_name}', 400, vus=400, max_vus=3000,
+                 note='blocking chain on a managed executor, JAX-RS async response') for executor_name in ('virtual', 'default')]
 REDIS_GET = [k6('redis-get', '08', '/lab/redis/product/42?mode=distributed', 2000, vus=200, note='cache hit served from Redis (network hop)')]
 
-def phase(id, backend, env=None, experiments=(), probes=(), cpus=4, title='', repeat=1, extra_ports=()):
-    return dict(id=id, backend=backend, env=env or {}, experiments=list(experiments), probes=list(probes), cpus=cpus, title=title or id,
+
+def phase(phase_id, backend, env=None, experiments=(), probes=(), cpus=4, title='', repeat=1, extra_ports=()):
+    return dict(id=phase_id, backend=backend, env=env or {}, experiments=list(experiments), probes=list(probes), cpus=cpus, title=title or phase_id,
                 repeat=repeat, extra_ports=list(extra_ports))
+
 
 J25P = {'JAVA_VERSION': '25', 'LAB_VIRTUAL_THREADS': 'false', 'LAB_CACHE_STRATEGY': 'snapshot'}
 # v2: repeatability (5 runs per configuration) and the experiments added after the first report.
@@ -115,8 +118,8 @@ V2_PHASES = [
     # system property is ignored (same for v5b-redis-jakarta-dns0). v6b sets the security property itself.
     phase('v6-outage-jakarta-dns0', 'jakarta', {'LAB_JAVA_TOOL_OPTIONS': '-Dsun.net.inetaddr.negative.ttl=0'}, [], ['outage'], extra_ports=[18084],
           title='Jedis, sun.net.inetaddr.negative.ttl=0 (ignored by the JDK, see v6b)'),
-    *[phase(f'v6-outage-dotnet-hb{hb}', 'dotnet', {'DOTNET_VERSION': '10.0', 'REDIS_HEARTBEAT_MS': str(hb)}, [], ['outage'], extra_ports=[18085],
-            title=f'StackExchange.Redis, heartbeat {hb} ms') for hb in (1000, 500, 100)],
+    *[phase(f'v6-outage-dotnet-hb{heartbeat_ms}', 'dotnet', {'DOTNET_VERSION': '10.0', 'REDIS_HEARTBEAT_MS': str(heartbeat_ms)}, [], ['outage'], extra_ports=[18085],
+            title=f'StackExchange.Redis, heartbeat {heartbeat_ms} ms') for heartbeat_ms in (1000, 500, 100)],
     # v6b: the JVM DNS cache A/B done correctly, through the security property (infrastructure/jvm/*.security).
     phase('v6b-outage-jakarta-neg0', 'jakarta', {'LAB_JAVA_TOOL_OPTIONS': '-Djava.security.properties=/lab-jvm/negative-ttl-0.security'}, [], ['outage'],
           extra_ports=[18084], title='Jedis, networkaddress.cache.negative.ttl=0'),
@@ -140,46 +143,50 @@ PHASES = [
           title='Spring Boot / Java 25 / virtual threads / snapshot'),
     phase('spring-j17-platform-snapshot', 'spring', {'JAVA_VERSION': '17', 'LAB_VIRTUAL_THREADS': 'false', 'LAB_CACHE_STRATEGY': 'snapshot'}, CATALOG[:1] + SATURATION, ['cpu'],
           title='Spring Boot / Java 17 / platform threads / snapshot'),
-    *[phase(f'spring-j25-platform-{s}', 'spring', {'JAVA_VERSION': '25', 'LAB_VIRTUAL_THREADS': 'false', 'LAB_CACHE_STRATEGY': s}, CATALOG,
-            title=f'Spring Boot / Java 25 / platform threads / {s}') for s in ('synchronized', 'concurrent', 'caffeine')],
+    *[phase(f'spring-j25-platform-{cache_strategy}', 'spring', {'JAVA_VERSION': '25', 'LAB_VIRTUAL_THREADS': 'false', 'LAB_CACHE_STRATEGY': cache_strategy}, CATALOG,
+            title=f'Spring Boot / Java 25 / platform threads / {cache_strategy}') for cache_strategy in ('synchronized', 'concurrent', 'caffeine')],
     phase('jakarta-j25-snapshot', 'jakarta', {'LAB_CACHE_STRATEGY': 'snapshot'}, FULL, ['correctness', 'cpu'], title='Jakarta EE (WildFly 42) / Java 25 / snapshot'),
     phase('dotnet10-snapshot', 'dotnet', {'DOTNET_VERSION': '10.0', 'LAB_CACHE_STRATEGY': 'snapshot'}, FULL, ['correctness', 'cpu'], title='ASP.NET Core / .NET 10 / snapshot'),
     phase('dotnet11-snapshot', 'dotnet', {'DOTNET_VERSION': '11.0', 'LAB_CACHE_STRATEGY': 'snapshot'}, CATALOG[:1] + SATURATION, ['cpu'], title='ASP.NET Core / .NET 11 / snapshot'),
-    *[phase(f'cpu{c}-{b}', b, env, [], ['cpu'], cpus=c, title=f'{b} CPU quota {c}')
-      for c in (1, 2, 8)
-      for b, env in (('spring', {'JAVA_VERSION': '25', 'LAB_VIRTUAL_THREADS': 'false'}), ('jakarta', {}), ('dotnet', {'DOTNET_VERSION': '10.0'}))],
+    *[phase(f'cpu{cpu_quota}-{backend}', backend, env, [], ['cpu'], cpus=cpu_quota, title=f'{backend} CPU quota {cpu_quota}')
+      for cpu_quota in (1, 2, 8)
+      for backend, env in (('spring', {'JAVA_VERSION': '25', 'LAB_VIRTUAL_THREADS': 'false'}), ('jakarta', {}), ('dotnet', {'DOTNET_VERSION': '10.0'}))],
     *V2_PHASES,
 ]
 
 # ---- helpers ---------------------------------------------------------------------------------------
-def sh(args, env=None, check=True, timeout=1800):
-    p = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout)
-    if check and p.returncode != 0:
-        raise RuntimeError(f'{" ".join(args)} failed ({p.returncode}):\n{p.stdout[-3000:]}\n{p.stderr[-3000:]}')
-    return p
+def run_command(args, env=None, check=True, timeout=1800):
+    process = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout)
+    if check and process.returncode != 0:
+        raise RuntimeError(f'{" ".join(args)} failed ({process.returncode}):\n{process.stdout[-3000:]}\n{process.stderr[-3000:]}')
+    return process
 
-def compose_env(ph):
+
+def compose_env(phase_spec):
     env = dict(os.environ)
-    env.update({'SPRING_PROFILES_ACTIVE': 'lab', 'LAB_CPUS': str(ph['cpus']), 'LAB_MEMORY': '2g', 'LAB_CACHE_STRATEGY': 'snapshot',
+    env.update({'SPRING_PROFILES_ACTIVE': 'lab', 'LAB_CPUS': str(phase_spec['cpus']), 'LAB_MEMORY': '2g', 'LAB_CACHE_STRATEGY': 'snapshot',
                 'REDIS_PORT': '16379', 'REDIS_POOL_MAX': '8'})
-    for b in BACKENDS.values():
-        env[b['port_env']] = str(b['port'])
-        env[b['port2_env']] = str(b['port2'])
-    env.update(ph['env'])
+    for backend in BACKENDS.values():
+        env[backend['port_env']] = str(backend['port'])
+        env[backend['port2_env']] = str(backend['port2'])
+    env.update(phase_spec['env'])
     return env
+
 
 def compose(env, *args, profiles=('jakarta', 'dotnet'), timeout=1800):
     # The Redis overlay is always included so that app2/redis can be stopped; they only start when named explicitly.
     base = ['docker', 'compose', '-f', 'docker-compose.yml', '-f', 'docker-compose.cpu.yml', '-f', 'docker-compose.redis.yml']
-    for p in profiles:
-        base += ['--profile', p]
-    return sh(base + list(args), env=env, timeout=timeout)
+    for profile in profiles:
+        base += ['--profile', profile]
+    return run_command(base + list(args), env=env, timeout=timeout)
+
 
 def call(url, method='GET', timeout=120):
-    req = urllib.request.Request(url, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        body = r.read()
+    request = urllib.request.Request(url, method=method)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = response.read()
         return json.loads(body) if body else None
+
 
 def wait_ready(port, limit=300):
     end = time.time() + limit
@@ -191,354 +198,378 @@ def wait_ready(port, limit=300):
             time.sleep(2)
     raise RuntimeError(f'backend on {port} not ready after {limit}s')
 
-def start(ph):
-    env = compose_env(ph)
-    b = BACKENDS[ph['backend']]
-    redis = bool(ph['extra_ports'])
-    others = [s for k, x in BACKENDS.items() if k != ph['backend'] for s in (x['service'], x['second'])] + ([] if redis else [b['second'], 'redis'])
+
+def start(phase_spec):
+    env = compose_env(phase_spec)
+    backend = BACKENDS[phase_spec['backend']]
+    redis = bool(phase_spec['extra_ports'])
+    others = [service for backend_name, other in BACKENDS.items() if backend_name != phase_spec['backend'] for service in (other['service'], other['second'])] + ([] if redis else [backend['second'], 'redis'])
     compose(env, 'stop', *others)
-    compose(env, 'up', '-d', '--build', '--force-recreate', b['service'], 'mock-api', *(['redis', b['second']] if redis else []), timeout=3600)
-    wait_ready(b['port'])
-    for p in ph['extra_ports']:
-        wait_ready(p)
-    info = call(f'http://127.0.0.1:{b["port"]}/lab/threads/info')
-    img = sh(['docker', 'inspect', '--format', '{{.Config.Image}} {{.Image}}', container(ph)], check=False).stdout.strip()
-    db = sh(['docker', 'inspect', '--format', '{{.Config.Image}}', f'{PROJECT}-{ {"spring": "mysql", "jakarta": "jakarta-db", "dotnet": "dotnet-db"}[ph["backend"]] }-1'], check=False).stdout.strip()
-    info = {**(info or {}), 'image': img, 'db_image': db}
+    compose(env, 'up', '-d', '--build', '--force-recreate', backend['service'], 'mock-api', *(['redis', backend['second']] if redis else []), timeout=3600)
+    wait_ready(backend['port'])
+    for port in phase_spec['extra_ports']:
+        wait_ready(port)
+    info = call(f'http://127.0.0.1:{backend["port"]}/lab/threads/info')
+    container_image = run_command(['docker', 'inspect', '--format', '{{.Config.Image}} {{.Image}}', container(phase_spec)], check=False).stdout.strip()
+    database_image = run_command(['docker', 'inspect', '--format', '{{.Config.Image}}', f'{PROJECT}-{ {"spring": "mysql", "jakarta": "jakarta-db", "dotnet": "dotnet-db"}[phase_spec["backend"]] }-1'], check=False).stdout.strip()
+    info = {**(info or {}), 'image': container_image, 'db_image': database_image}
     return env, info
+
 
 def settle(port, limit=300, fast_ms=200, needed=3):
     """Wait until the backend has drained queued work: `needed` consecutive fast catalogue reads."""
-    end, ok = time.time() + limit, 0
-    while time.time() < end and ok < needed:
-        t = time.perf_counter()
+    end, fast_streak = time.time() + limit, 0
+    while time.time() < end and fast_streak < needed:
+        started = time.perf_counter()
         try:
             call(f'http://127.0.0.1:{port}/api/products/1', timeout=15)
-            ok = ok + 1 if (time.perf_counter() - t) * 1000 < fast_ms else 0
+            fast_streak = fast_streak + 1 if (time.perf_counter() - started) * 1000 < fast_ms else 0
         except Exception:
-            ok = 0
+            fast_streak = 0
         time.sleep(1)
-    return ok >= needed
+    return fast_streak >= needed
 
-def container(ph):
-    return f'{PROJECT}-{BACKENDS[ph["backend"]]["service"]}-1'
+
+def container(phase_spec):
+    return f'{PROJECT}-{BACKENDS[phase_spec["backend"]]["service"]}-1'
+
 
 def docker_stats(name):
-    p = sh(['docker', 'stats', '--no-stream', '--format', '{{json .}}', name], check=False, timeout=60)
+    process = run_command(['docker', 'stats', '--no-stream', '--format', '{{json .}}', name], check=False, timeout=60)
     try:
-        s = json.loads(p.stdout.strip().splitlines()[-1])
-        return {'cpu': s.get('CPUPerc'), 'mem': s.get('MemUsage')}
+        stats = json.loads(process.stdout.strip().splitlines()[-1])
+        return {'cpu': stats.get('CPUPerc'), 'mem': stats.get('MemUsage')}
     except Exception:
         return {}
 
-def run_k6(ph, exp, out_dir, measured=True, rep=None):
-    b = BACKENDS[ph['backend']]
-    name = f'{ph["id"]}__{exp["id"]}' + (f'__r{rep}' if rep else '')
+
+def run_k6(phase_spec, experiment, out_dir, measured=True, repetition=None):
+    backend = BACKENDS[phase_spec['backend']]
+    name = f'{phase_spec["id"]}__{experiment["id"]}' + (f'__r{repetition}' if repetition else '')
     # High-rate runs need a longer warm-up: WildFly's larger code path is still being JIT-compiled after 10 s.
-    duration = exp['duration'] if measured else ('30s' if exp['rate'] >= 1000 else '10s')
+    duration = experiment['duration'] if measured else ('30s' if experiment['rate'] >= 1000 else '10s')
     args = ['docker', 'run', '--rm', '--network', NETWORK, '-v', f'{ROOT / "benchmarks" / "k6"}:/scripts:ro', '-v', f'{out_dir}:/out',
-            '-e', f'BASE_URL=http://{b["service"]}:8080', '-e', f'LAB_PATH={exp["path"]}', '-e', f'METHOD={exp["method"]}',
-            '-e', f'RATE={exp["rate"]}', '-e', f'DURATION={duration}', '-e', f'VUS={exp["vus"]}', '-e', f'MAX_VUS={exp["max_vus"]}',
+            '-e', f'BASE_URL=http://{backend["service"]}:8080', '-e', f'LAB_PATH={experiment["path"]}', '-e', f'METHOD={experiment["method"]}',
+            '-e', f'RATE={experiment["rate"]}', '-e', f'DURATION={duration}', '-e', f'VUS={experiment["vus"]}', '-e', f'MAX_VUS={experiment["max_vus"]}',
             K6_IMAGE, 'run', '--quiet', '--summary-export', f'/out/{name}.json' if measured else '/out/warmup.json', '/scripts/workload.js']
     sample = {}
     if measured:
-        secs = int(exp['duration'].rstrip('s'))
-        t = threading.Timer(secs / 2, lambda: sample.update(docker_stats(container(ph))))
-        t.start()
-    p = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=1800)
+        seconds = int(experiment['duration'].rstrip('s'))
+        sampler = threading.Timer(seconds / 2, lambda: sample.update(docker_stats(container(phase_spec))))
+        sampler.start()
+    process = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=1800)
     if not measured:
         (out_dir / 'warmup.json').unlink(missing_ok=True)
         return None
-    t.join()
+    sampler.join()
     path = out_dir / f'{name}.json'
     if not path.exists():
-        return {'error': f'k6 exit {p.returncode}: {p.stderr[-800:]}'}
-    m = json.loads(path.read_text())['metrics']
-    d = m.get('http_req_duration', {})
-    reqs = m.get('http_reqs', {})
-    failed = m.get('http_req_failed', {})
-    drop = m.get('dropped_iterations', {})
-    return {'k6_exit': p.returncode, 'p50': d.get('med'), 'p95': d.get('p(95)'), 'p99': d.get('p(99)'), 'max': d.get('max'), 'avg': d.get('avg'),
-            'rps': reqs.get('rate'), 'requests': reqs.get('count'), 'failed_rate': failed.get('value'), 'dropped': drop.get('count', 0),
-            'vus_max': m.get('vus_max', {}).get('value'), 'container': sample}
+        return {'error': f'k6 exit {process.returncode}: {process.stderr[-800:]}'}
+    metrics = json.loads(path.read_text())['metrics']
+    durations = metrics.get('http_req_duration', {})
+    requests = metrics.get('http_reqs', {})
+    failed = metrics.get('http_req_failed', {})
+    dropped = metrics.get('dropped_iterations', {})
+    return {'k6_exit': process.returncode, 'p50': durations.get('med'), 'p95': durations.get('p(95)'), 'p99': durations.get('p(99)'), 'max': durations.get('max'), 'avg': durations.get('avg'),
+            'rps': requests.get('rate'), 'requests': requests.get('count'), 'failed_rate': failed.get('value'), 'dropped': dropped.get('count', 0),
+            'vus_max': metrics.get('vus_max', {}).get('value'), 'container': sample}
+
 
 def parallel(urls, method='GET', workers=100):
     """Fire all URLs at once (barrier) and return (json results, elapsed ms per call)."""
     barrier = threading.Barrier(min(len(urls), workers))
-    def one(u):
+
+    def timed_call(url):
         try:
             barrier.wait(timeout=30)
         except threading.BrokenBarrierError:
             pass
-        t = time.perf_counter()
+        started = time.perf_counter()
         try:
-            r = call(u, method, timeout=60)
-        except Exception as e:
-            r = {'error': str(e)}
-        return r, (time.perf_counter() - t) * 1000
-    with concurrent.futures.ThreadPoolExecutor(min(len(urls), workers)) as ex:
-        out = list(ex.map(one, urls))
-    return [o[0] for o in out], [o[1] for o in out]
+            result = call(url, method, timeout=60)
+        except Exception as error:
+            result = {'error': str(error)}
+        return result, (time.perf_counter() - started) * 1000
+    with concurrent.futures.ThreadPoolExecutor(min(len(urls), workers)) as executor:
+        results = list(executor.map(timed_call, urls))
+    return [item[0] for item in results], [item[1] for item in results]
+
 
 def probe_di2(port):
     """Lab 06: captive dependency identity and shared mutable state under 200 concurrent requests."""
     base = f'http://127.0.0.1:{port}'
-    res = {}
+    result = {}
     fresh_mode = 'scoped' if port == BACKENDS['dotnet']['port'] else 'provider'
     for mode in ('captured', fresh_mode):
-        ids = [call(f'{base}/lab/di/captive?mode={mode}')['id'] for _ in range(5)]
-        res[f'captive_{mode}'] = {'calls': 5, 'distinct_ids': len(set(map(str, ids)))}
+        captive_ids = [call(f'{base}/lab/di/captive?mode={mode}')['id'] for _ in range(5)]
+        result[f'captive_{mode}'] = {'calls': 5, 'distinct_ids': len(set(map(str, captive_ids)))}
     for mode in ('singleton', 'request'):
-        bad = total = 0
-        for rnd in range(3):
-            urls = [f'{base}/lab/di/mutable?mode={mode}&user=u{rnd}-{i}&delayMs=5' for i in range(200)]
-            rs, _ = parallel(urls)
-            ok = [r for r in rs if 'correct' in r]
-            bad += sum(not r['correct'] for r in ok)
-            total += len(ok)
-        res[f'mutable_{mode}'] = {'requests': total, 'wrong_user_returned': bad}
-    return res
+        wrong = total = 0
+        for round_index in range(3):
+            urls = [f'{base}/lab/di/mutable?mode={mode}&user=u{round_index}-{request_index}&delayMs=5' for request_index in range(200)]
+            responses, _ = parallel(urls)
+            answered = [response for response in responses if 'correct' in response]
+            wrong += sum(not response['correct'] for response in answered)
+            total += len(answered)
+        result[f'mutable_{mode}'] = {'requests': total, 'wrong_user_returned': wrong}
+    return result
+
 
 def probe_events(port):
     """Lab 07: 100 concurrent event + 100 direct changes and 20 rollbacks on a fresh product id; audit must be exactly 200."""
     base = f'http://127.0.0.1:{port}'
-    pid = int(time.time()) % 1_000_000 + 100_000
-    before = call(f'{base}/lab/events/state?id={pid}')
-    urls = [f'{base}/lab/events/price-change?id={pid}&cents=500&mode={"event" if i % 2 else "direct"}' for i in range(200)]
-    rs, ms = parallel(urls, 'POST', workers=50)
-    errors = sum('error' in r for r in rs)
-    rb, _ = parallel([f'{base}/lab/events/price-change?id={pid}&cents=777&mode=event&rollback=true' for _ in range(20)], 'POST', workers=20)
+    product_id = int(time.time()) % 1_000_000 + 100_000
+    before = call(f'{base}/lab/events/state?id={product_id}')
+    urls = [f'{base}/lab/events/price-change?id={product_id}&cents=500&mode={"event" if request_index % 2 else "direct"}' for request_index in range(200)]
+    responses, latencies_ms = parallel(urls, 'POST', workers=50)
+    errors = sum('error' in response for response in responses)
+    rollback_responses, _ = parallel([f'{base}/lab/events/price-change?id={product_id}&cents=777&mode=event&rollback=true' for _ in range(20)], 'POST', workers=20)
     end = time.time() + 15
     state = None
     while time.time() < end:
-        state = call(f'{base}/lab/events/state?id={pid}')
+        state = call(f'{base}/lab/events/state?id={product_id}')
         if state['auditCount'] - before['auditCount'] >= 200 - errors:
             break
         time.sleep(0.5)
     time.sleep(1)
-    state = call(f'{base}/lab/events/state?id={pid}')
-    return {'product': pid, 'committed_changes': 200 - errors, 'request_errors': errors, 'audit_delta': state['auditCount'] - before['auditCount'],
-            'rollbacks_sent': 20, 'rollback_http_errors': sum('error' in r for r in rb), 'final_cents': state['cents'],
-            'rolled_back_price_visible': state['cents'] == 777, 'p50_ms': statistics.median(ms)}
+    state = call(f'{base}/lab/events/state?id={product_id}')
+    return {'product': product_id, 'committed_changes': 200 - errors, 'request_errors': errors, 'audit_delta': state['auditCount'] - before['auditCount'],
+            'rollbacks_sent': 20, 'rollback_http_errors': sum('error' in response for response in rollback_responses), 'final_cents': state['cents'],
+            'rolled_back_price_visible': state['cents'] == 777, 'p50_ms': statistics.median(latencies_ms)}
+
 
 def probe_pinning(port):
     base = f'http://127.0.0.1:{port}'
-    res = {}
+    result = {}
     for mode in ('synchronized', 'reentrant'):
         url = f'{base}/lab/threads/pinning?mode={mode}&tasks=100&sleepMs=50'
         for _ in range(3):
             call(url)
         runs = [call(url) for _ in range(10)]
-        res[mode] = {'median_ms': statistics.median(r['elapsedMs'] for r in runs), 'min_ms': min(r['elapsedMs'] for r in runs),
-                     'max_ms': max(r['elapsedMs'] for r in runs), 'carriers': runs[0]['carriers'], 'runtime': runs[0]['runtime']}
-    return res
+        result[mode] = {'median_ms': statistics.median(run['elapsedMs'] for run in runs), 'min_ms': min(run['elapsedMs'] for run in runs),
+                     'max_ms': max(run['elapsedMs'] for run in runs), 'carriers': runs[0]['carriers'], 'runtime': runs[0]['runtime']}
+    return result
+
 
 def probe_redis(port):
     """Lab 08: 50 concurrent misses on each of two instances (100 total) per mode; count loads in Redis."""
     port2 = PORT2[port]
     # Fallbacks to MySQL since startup, i.e. during the k6 runs of this phase (Redis errors or, for Jedis, pool waits > 500 ms).
-    res = {'client_stats_after_k6': call(f'http://127.0.0.1:{port}/lab/redis/loads?id=1')}
+    result = {'client_stats_after_k6': call(f'http://127.0.0.1:{port}/lab/redis/loads?id=1')}
     for mode in ('none', 'local', 'distributed'):
-        loads, p50 = [], []
+        loads, round_p50s = [], []
         for _ in range(5):
             call(f'http://127.0.0.1:{port}/lab/redis/reset?id=42', 'POST')
-            urls = [f'http://127.0.0.1:{p}/lab/redis/product/42?mode={mode}' for p in (port, port2) for _ in range(50)]
-            rs, ms = parallel(urls)
+            urls = [f'http://127.0.0.1:{target_port}/lab/redis/product/42?mode={mode}' for target_port in (port, port2) for _ in range(50)]
+            responses, latencies_ms = parallel(urls)
             loads.append(call(f'http://127.0.0.1:{port}/lab/redis/loads?id=42')['loads'])
-            p50.append(statistics.median(ms))
-        res[mode] = {'requests_per_round': 100, 'instances': 2, 'loads_min': min(loads), 'loads_max': max(loads), 'loads': loads,
-                     'client_p50_ms_median': statistics.median(p50)}
-    return res
+            round_p50s.append(statistics.median(latencies_ms))
+        result[mode] = {'requests_per_round': 100, 'instances': 2, 'loads_min': min(loads), 'loads_max': max(loads), 'loads': loads,
+                     'client_p50_ms_median': statistics.median(round_p50s)}
+    return result
+
 
 def probe_ownership(port):
     """Lab 06: who disposes container-created objects? 100 objects per mode; counts created vs closed/disposed."""
     base = f'http://127.0.0.1:{port}'
     modes = {BACKENDS['spring']['port']: ('container', 'caller'), BACKENDS['jakarta']['port']: ('leak', 'destroy'), BACKENDS['dotnet']['port']: ('root', 'scope')}[port]
-    res = {m: call(f'{base}/lab/di/ownership?mode={m}&n=100') for m in modes}
+    result = {mode: call(f'{base}/lab/di/ownership?mode={mode}&n=100') for mode in modes}
     if port == BACKENDS['jakarta']['port']:
-        res['background_plain'] = call(f'{base}/lab/di/background?mode=plain')
-        res['background_activated'] = call(f'{base}/lab/di/background?mode=activated')
-    return res
+        result['background_plain'] = call(f'{base}/lab/di/background?mode=plain')
+        result['background_activated'] = call(f'{base}/lab/di/background?mode=activated')
+    return result
+
 
 def probe_failure(port):
     """Lab 07: the audit side effect fails (failAudit=true) for 10 direct and 10 event changes on fresh products."""
     base = f'http://127.0.0.1:{port}'
-    out = {}
+    result = {}
     for mode in ('direct', 'event'):
-        pid = int(time.time() * 1000) % 1_000_000 + 3_000_000
+        product_id = int(time.time() * 1000) % 1_000_000 + 3_000_000
         codes = []
-        for i in range(10):
+        for attempt in range(10):
             try:
-                call(f'{base}/lab/events/price-change?id={pid}&cents={100 + i}&mode={mode}&failAudit=true', 'POST')
+                call(f'{base}/lab/events/price-change?id={product_id}&cents={100 + attempt}&mode={mode}&failAudit=true', 'POST')
                 codes.append(200)
-            except urllib.error.HTTPError as e:
-                codes.append(e.code)
-        time.sleep(5)       # > outbox retry interval; after-commit listeners are long done
-        st = call(f'{base}/lab/events/state?id={pid}')
-        out[mode] = {'http_status': sorted(set(codes)), 'price_committed': st['cents'] != -1, 'final_cents': st['cents'],
-                     'audit_rows': st['auditCount'], 'outbox_pending': st.get('outboxPending')}
-    return out
+            except urllib.error.HTTPError as error:
+                codes.append(error.code)
+        time.sleep(5)  # > outbox retry interval; after-commit listeners are long done
+        state = call(f'{base}/lab/events/state?id={product_id}')
+        result[mode] = {'http_status': sorted(set(codes)), 'price_committed': state['cents'] != -1, 'final_cents': state['cents'],
+                     'audit_rows': state['auditCount'], 'outbox_pending': state.get('outboxPending')}
+    return result
+
 
 def probe_staleness(port, samples=5):
     """Lab 01: time from a committed rename until the cache serves it (journal refresh every 10 s, no manual refresh)."""
     base = f'http://127.0.0.1:{port}'
-    out = []
-    for i in range(samples):
+    delays_ms = []
+    for sample_index in range(samples):
         name = f'Staleness {int(time.time() * 1000)}'
         body = json.dumps({'name': name}).encode()
-        req = urllib.request.Request(f'{base}/api/products/77', data=body, method='PUT', headers={'Content-Type': 'application/json'})
-        urllib.request.urlopen(req, timeout=30).read()
-        t0 = time.perf_counter()
-        while time.perf_counter() - t0 < 30:
+        request = urllib.request.Request(f'{base}/api/products/77', data=body, method='PUT', headers={'Content-Type': 'application/json'})
+        urllib.request.urlopen(request, timeout=30).read()
+        renamed_at = time.perf_counter()
+        while time.perf_counter() - renamed_at < 30:
             if call(f'{base}/api/products/77')['name'] == name:
                 break
             time.sleep(0.05)
-        out.append(round((time.perf_counter() - t0) * 1000))
-        time.sleep(1.7 * (i + 1))   # de-correlate the samples from the 10 s refresh period
-    return {'samples_ms': out, 'median_ms': statistics.median(out), 'max_ms': max(out), 'refresh_interval_s': 10}
+        delays_ms.append(round((time.perf_counter() - renamed_at) * 1000))
+        time.sleep(1.7 * (sample_index + 1))  # de-correlate the samples from the 10 s refresh period
+    return {'samples_ms': delays_ms, 'median_ms': statistics.median(delays_ms), 'max_ms': max(delays_ms), 'refresh_interval_s': 10}
 
-def outage(a, kind):
+
+def outage(base_url, kind):
     """Redis stopped (container gone: connection refused / name not resolvable) or paused (TCP still accepted, no
     replies): latency of the fallback path for 10 sequential and 50 concurrent requests, then the time until the
     client serves from Redis again."""
-    redis_c = f'{PROJECT}-redis-1'
-    url = f'{a}/lab/redis/product/42?mode=distributed'
-    call(f'{a}/lab/redis/reset?id=42', 'POST')
-    call(url)             # warm connection(s), value cached
-    sh(['docker', kind, redis_c], check=False, timeout=120)
+    redis_container = f'{PROJECT}-redis-1'
+    url = f'{base_url}/lab/redis/product/42?mode=distributed'
+    call(f'{base_url}/lab/redis/reset?id=42', 'POST')
+    call(url)  # warm connection(s), value cached
+    run_command(['docker', kind, redis_container], check=False, timeout=120)
     try:
-        seq = []
+        sequential = []
         for _ in range(10):
-            t = time.perf_counter()
-            r = call(url)
-            seq.append(((time.perf_counter() - t) * 1000, r['source'], r.get('error')))
-        rs, ms = parallel([url] * 50)
-        catalog_ok = call(f'{a}/api/products/42')['id'] == 42
+            started = time.perf_counter()
+            response = call(url)
+            sequential.append(((time.perf_counter() - started) * 1000, response['source'], response.get('error')))
+        responses, latencies_ms = parallel([url] * 50)
+        catalog_ok = call(f'{base_url}/api/products/42')['id'] == 42
     finally:
-        sh(['docker', {'stop': 'start', 'pause': 'unpause'}[kind], redis_c], check=False, timeout=120)
-    t0 = time.perf_counter()
+        run_command(['docker', {'stop': 'start', 'pause': 'unpause'}[kind], redis_container], check=False, timeout=120)
+    restored_at = time.perf_counter()
     polls = 0
     recovered = None
-    while time.perf_counter() - t0 < 60:
+    while time.perf_counter() - restored_at < 60:
         polls += 1
         try:
             if call(url, timeout=10)['source'] != 'db-fallback':
-                recovered = round((time.perf_counter() - t0) * 1000)
+                recovered = round((time.perf_counter() - restored_at) * 1000)
                 break
         except Exception:
             pass
         time.sleep(0.05)
-    seq_ms = [x[0] for x in seq]
-    return {'sequential_10': {'first_ms': round(seq_ms[0], 1), 'median_ms': round(statistics.median(seq_ms), 1), 'max_ms': round(max(seq_ms), 1),
-                              'sources': sorted({x[1] for x in seq}), 'errors': sorted({str(x[2]) for x in seq})},
-            'concurrent_50': {'p50_ms': round(statistics.median(ms), 1), 'max_ms': round(max(ms), 1),
-                              'sources': sorted({str(r.get('source', 'http-error')) for r in rs}), 'errors': sorted({str(r.get('error')) for r in rs})},
+    sequential_ms = [sample[0] for sample in sequential]
+    return {'sequential_10': {'first_ms': round(sequential_ms[0], 1), 'median_ms': round(statistics.median(sequential_ms), 1), 'max_ms': round(max(sequential_ms), 1),
+                              'sources': sorted({sample[1] for sample in sequential}), 'errors': sorted({str(sample[2]) for sample in sequential})},
+            'concurrent_50': {'p50_ms': round(statistics.median(latencies_ms), 1), 'max_ms': round(max(latencies_ms), 1),
+                              'sources': sorted({str(response.get('source', 'http-error')) for response in responses}), 'errors': sorted({str(response.get('error')) for response in responses})},
             'catalog_api_still_ok': catalog_ok, 'recovery_ms_after_restore': recovered, 'recovery_polls': polls}
+
 
 def probe_redis2(port):
     """Lab 08: cross-instance consistency, explicit invalidation and Redis failure behaviour."""
     port2 = PORT2[port]
-    a, b = f'http://127.0.0.1:{port}', f'http://127.0.0.1:{port2}'
-    res = {}
-    original = call(f'{a}/api/products/42')['name']
-    def rename(n):
-        req = urllib.request.Request(f'{a}/api/products/42', data=json.dumps({'name': n}).encode(), method='PUT', headers={'Content-Type': 'application/json'})
-        urllib.request.urlopen(req, timeout=30).read()
-    call(f'{a}/lab/redis/reset?id=42', 'POST')
-    call(f'{a}/lab/redis/product/42')          # A loads and caches the old name
-    new = f'Product 42 v{int(time.time())}'
-    rename(new)                                   # DB write, no cache invalidation
-    stale = json.loads(call(f'{b}/lab/redis/product/42')['value'])['name']
-    call(f'{a}/lab/redis/invalidate?id=42', 'POST')
-    fresh = json.loads(call(f'{b}/lab/redis/product/42')['value'])['name']
-    res['consistency'] = {'db_value': new, 'instance_b_before_invalidate': stale, 'stale_read': stale != new,
-                          'instance_b_after_invalidate': fresh, 'fresh_after_invalidate': fresh == new, 'ttl_s': 30}
+    first_base, second_base = f'http://127.0.0.1:{port}', f'http://127.0.0.1:{port2}'
+    result = {}
+    original = call(f'{first_base}/api/products/42')['name']
+
+    def rename(name):
+        request = urllib.request.Request(f'{first_base}/api/products/42', data=json.dumps({'name': name}).encode(), method='PUT', headers={'Content-Type': 'application/json'})
+        urllib.request.urlopen(request, timeout=30).read()
+    call(f'{first_base}/lab/redis/reset?id=42', 'POST')
+    call(f'{first_base}/lab/redis/product/42')  # A loads and caches the old name
+    new_name = f'Product 42 v{int(time.time())}'
+    rename(new_name)  # DB write, no cache invalidation
+    stale = json.loads(call(f'{second_base}/lab/redis/product/42')['value'])['name']
+    call(f'{first_base}/lab/redis/invalidate?id=42', 'POST')
+    fresh = json.loads(call(f'{second_base}/lab/redis/product/42')['value'])['name']
+    result['consistency'] = {'db_value': new_name, 'instance_b_before_invalidate': stale, 'stale_read': stale != new_name,
+                          'instance_b_after_invalidate': fresh, 'fresh_after_invalidate': fresh == new_name, 'ttl_s': 30}
     rename(original)
-    call(f'{a}/lab/redis/reset?id=42', 'POST')
-    res['redis_stopped'] = outage(a, 'stop')
-    res['redis_paused'] = outage(a, 'pause')
-    res['client'] = call(f'{a}/lab/redis/loads?id=42').get('client')
-    return res
+    call(f'{first_base}/lab/redis/reset?id=42', 'POST')
+    result['redis_stopped'] = outage(first_base, 'stop')
+    result['redis_paused'] = outage(first_base, 'pause')
+    result['client'] = call(f'{first_base}/lab/redis/loads?id=42').get('client')
+    return result
+
 
 OUTAGE_KINDS = {
-    # kind: (break Redis, restore Redis). DNS = whether the name `redis` still resolves during the outage.
-    'stop':  (['docker', 'stop', '{c}'], ['docker', 'start', '{c}']),                                  # container gone, DNS fails
-    'pause': (['docker', 'pause', '{c}'], ['docker', 'unpause', '{c}']),                               # DNS ok, TCP open, no replies
-    'kill':  (['docker', 'exec', '{c}', 'redis-cli', 'shutdown', 'nosave'], ['docker', 'exec', '-d', '{c}', 'redis-server']),  # DNS ok, connection refused
+    # kind: (break Redis, restore_command Redis). DNS = whether the name `redis` still resolves during the outage.
+    'stop': (['docker', 'stop', '{c}'], ['docker', 'start', '{c}']),  # container gone, DNS fails
+    'pause': (['docker', 'pause', '{c}'], ['docker', 'unpause', '{c}']),  # DNS ok, TCP open, no replies
+    'kill': (['docker', 'exec', '{c}', 'redis-cli', 'shutdown', 'nosave'], ['docker', 'exec', '-d', '{c}', 'redis-server']),  # DNS ok, connection refused
 }
 
-def pct(xs, p):
+
+def percentile(values, percent):
     """Nearest-rank percentile."""
-    xs = sorted(xs)
-    return xs[min(len(xs) - 1, max(0, -(-p * len(xs) // 100) - 1))]
+    values = sorted(values)
+    return values[min(len(values) - 1, max(0, -(-percent * len(values) // 100) - 1))]
 
-def dist(xs):
-    return {'n': len(xs), 'median_ms': round(statistics.median(xs), 1), 'p95_ms': round(pct(xs, 95), 1), 'p99_ms': round(pct(xs, 99), 1),
-            'min_ms': round(min(xs), 1), 'max_ms': round(max(xs), 1)}
 
-def probe_outage(port, reps=5):
-    """Lab 08: each outage kind `reps` times. Per repetition: 10 sequential + 50 concurrent requests while Redis is
+def distribution(values):
+    return {'n': len(values), 'median_ms': round(statistics.median(values), 1), 'p95_ms': round(percentile(values, 95), 1), 'p99_ms': round(percentile(values, 99), 1),
+            'min_ms': round(min(values), 1), 'max_ms': round(max(values), 1)}
+
+
+def probe_outage(port, repetitions=5):
+    """Lab 08: each outage kind `repetitions` times. Per repetition: 10 sequential + 50 concurrent requests while Redis is
     down, then poll every 50 ms after the restore command has returned until a response is served from Redis
     (recovery time). DB fallback queries = growth of the instance's fallback counter (each fallback is one MySQL
     query; the recovery polls are included). Connected clients are read from Redis after recovery."""
-    a = f'http://127.0.0.1:{port}'
-    url = f'{a}/lab/redis/product/42?mode=distributed'
-    c = f'{PROJECT}-redis-1'
-    def run(cmd):
-        sh([x.format(c=c) for x in cmd], check=False, timeout=120)
-    def one(u):
-        t = time.perf_counter()
+    base = f'http://127.0.0.1:{port}'
+    url = f'{base}/lab/redis/product/42?mode=distributed'
+    redis_container = f'{PROJECT}-redis-1'
+
+    def run(command):
+        run_command([part.format(c=redis_container) for part in command], check=False, timeout=120)
+
+    def timed_call(url):
+        started = time.perf_counter()
         try:
-            r = call(u, timeout=30)
-        except Exception as e:
-            r = {'error_http': type(e).__name__}
-        return r, (time.perf_counter() - t) * 1000
-    out = {'client': call(f'{a}/lab/redis/loads?id=42')}
-    for kind, (brk, restore) in OUTAGE_KINDS.items():
+            response = call(url, timeout=30)
+        except Exception as error:
+            response = {'error_http': type(error).__name__}
+        return response, (time.perf_counter() - started) * 1000
+    result = {'client': call(f'{base}/lab/redis/loads?id=42')}
+    for kind, (break_command, restore_command) in OUTAGE_KINDS.items():
         runs = []
-        for _ in range(reps):
-            call(f'{a}/lab/redis/reset?id=42', 'POST')
+        for _ in range(repetitions):
+            call(f'{base}/lab/redis/reset?id=42', 'POST')
             call(url)
             time.sleep(0.5)
-            fb0 = call(f'{a}/lab/redis/loads?id=42')['fallbacks']
-            run(brk)
+            fallbacks_before = call(f'{base}/lab/redis/loads?id=42')['fallbacks']
+            run(break_command)
             try:
-                seq = [one(url) for _ in range(10)]
-                rs, ms = parallel([url] * 50)
+                sequential = [timed_call(url) for _ in range(10)]
+                responses, latencies_ms = parallel([url] * 50)
             finally:
-                run(restore)
-            t0 = time.perf_counter()
+                run(restore_command)
+            restored_at = time.perf_counter()
             polls = 0
             recovered = None
-            while time.perf_counter() - t0 < 60:
+            while time.perf_counter() - restored_at < 60:
                 polls += 1
-                r, _ = one(url)
-                if r.get('source') in ('redis', 'loaded-or-waited'):
-                    recovered = (time.perf_counter() - t0) * 1000
+                response, _ = timed_call(url)
+                if response.get('source') in ('redis', 'loaded-or-waited'):
+                    recovered = (time.perf_counter() - restored_at) * 1000
                     break
                 time.sleep(0.05)
-            fb1 = call(f'{a}/lab/redis/loads?id=42')['fallbacks']
-            info = sh(['docker', 'exec', c, 'redis-cli', 'info', 'clients'], check=False).stdout
-            clients = next((int(l.split(':')[1]) for l in info.splitlines() if l.startswith('connected_clients:')), None)
-            all_r = [x[0] for x in seq] + rs
-            runs.append({'seq_ms': [x[1] for x in seq], 'conc_ms': ms, 'recovery_ms': recovered, 'polls': polls,
-                         'http_errors': sum(1 for r in all_r if 'error_http' in r or 'error' in r and 'source' not in r),
-                         'db_fallback_responses': sum(1 for r in all_r if r.get('source') == 'db-fallback'),
-                         'db_fallback_queries': fb1 - fb0, 'exceptions': sorted({str(r.get('error')) for r in all_r if r.get('error')}),
+            fallbacks_after = call(f'{base}/lab/redis/loads?id=42')['fallbacks']
+            info = run_command(['docker', 'exec', redis_container, 'redis-cli', 'info', 'clients'], check=False).stdout
+            clients = next((int(line.split(':')[1]) for line in info.splitlines() if line.startswith('connected_clients:')), None)
+            all_responses = [sample[0] for sample in sequential] + responses
+            runs.append({'seq_ms': [sample[1] for sample in sequential], 'conc_ms': latencies_ms, 'recovery_ms': recovered, 'polls': polls,
+                         'http_errors': sum(1 for response in all_responses if 'error_http' in response or 'error' in response and 'source' not in response),
+                         'db_fallback_responses': sum(1 for response in all_responses if response.get('source') == 'db-fallback'),
+                         'db_fallback_queries': fallbacks_after - fallbacks_before, 'exceptions': sorted({str(response.get('error')) for response in all_responses if response.get('error')}),
                          'connected_clients_after': clients})
             time.sleep(2)
-        rec = [r['recovery_ms'] for r in runs if r['recovery_ms'] is not None]
-        out[kind] = {'repetitions': reps, 'requests_per_rep': 60,
-                     'sequential': dist([x for r in runs for x in r['seq_ms']]), 'first_request_ms': [round(r['seq_ms'][0], 1) for r in runs],
-                     'concurrent_50': dist([x for r in runs for x in r['conc_ms']]),
-                     'recovery_ms': {'values': [round(x) for x in rec], 'median': round(statistics.median(rec)) if rec else None,
-                                     'min': round(min(rec)) if rec else None, 'max': round(max(rec)) if rec else None, 'not_recovered': reps - len(rec)},
-                     'http_error_rate': sum(r['http_errors'] for r in runs) / (60 * reps),
-                     'db_fallback_responses': sum(r['db_fallback_responses'] for r in runs),
-                     'db_fallback_queries_incl_polls': sum(r['db_fallback_queries'] for r in runs),
-                     'exceptions': sorted({e for r in runs for e in r['exceptions']}),
-                     'connected_clients_after': [r['connected_clients_after'] for r in runs]}
-    return out
+        recovery_times = [run['recovery_ms'] for run in runs if run['recovery_ms'] is not None]
+        result[kind] = {'repetitions': repetitions, 'requests_per_rep': 60,
+                     'sequential': distribution([value for run in runs for value in run['seq_ms']]), 'first_request_ms': [round(run['seq_ms'][0], 1) for run in runs],
+                     'concurrent_50': distribution([value for run in runs for value in run['conc_ms']]),
+                     'recovery_ms': {'values': [round(value) for value in recovery_times], 'median': round(statistics.median(recovery_times)) if recovery_times else None,
+                                     'min': round(min(recovery_times)) if recovery_times else None, 'max': round(max(recovery_times)) if recovery_times else None, 'not_recovered': repetitions - len(recovery_times)},
+                     'http_error_rate': sum(run['http_errors'] for run in runs) / (60 * repetitions),
+                     'db_fallback_responses': sum(run['db_fallback_responses'] for run in runs),
+                     'db_fallback_queries_incl_polls': sum(run['db_fallback_queries'] for run in runs),
+                     'exceptions': sorted({exception_name for run in runs for exception_name in run['exceptions']}),
+                     'connected_clients_after': [run['connected_clients_after'] for run in runs]}
+    return result
+
 
 def probe_redis_regression(port):
     """Lab 08 regression checks after the v1.1.0 review:
@@ -548,230 +579,238 @@ def probe_redis_regression(port):
     3. single-flight under an outage: 50 concurrent `local` misses, Redis is frozen while the leader loads; every
        follower must fall back to MySQL (no HTTP 500 from a wrapped leader exception);
     4. `distributed` still loads once per round across both instances."""
-    a = f'http://127.0.0.1:{port}'
-    b = f'http://127.0.0.1:{PORT2[port]}'
-    c = f'{PROJECT}-redis-1'
-    res = {}
-    res['lock_release'] = call(f'{a}/lab/redis/lock-check?id=42', 'POST')
+    base = f'http://127.0.0.1:{port}'
+    second_base = f'http://127.0.0.1:{PORT2[port]}'
+    redis_container = f'{PROJECT}-redis-1'
+    result = {}
+    result['lock_release'] = call(f'{base}/lab/redis/lock-check?id=42', 'POST')
 
-    def rename(n):
-        req = urllib.request.Request(f'{a}/api/products/42', data=json.dumps({'name': n}).encode(), method='PUT',
+    def rename(name):
+        request = urllib.request.Request(f'{base}/api/products/42', data=json.dumps({'name': name}).encode(), method='PUT',
                                      headers={'Content-Type': 'application/json'})
-        urllib.request.urlopen(req, timeout=30).read()
-    original = call(f'{a}/api/products/42')['name']
+        urllib.request.urlopen(request, timeout=30).read()
+    original = call(f'{base}/api/products/42')['name']
     tricky = 'Laptop "Pro" \\ 15″\ttab\nline üß€'
     try:
         rename(tricky)
-        call(f'{a}/lab/redis/reset?id=42', 'POST')
-        via_redis = call(f'{a}/lab/redis/product/42?mode=distributed')
-        cached = call(f'{b}/lab/redis/product/42?mode=distributed')          # second instance reads the cached JSON
-        sh(['docker', 'pause', c], check=False, timeout=60)
+        call(f'{base}/lab/redis/reset?id=42', 'POST')
+        via_redis = call(f'{base}/lab/redis/product/42?mode=distributed')
+        cached = call(f'{second_base}/lab/redis/product/42?mode=distributed')  # second instance reads the cached JSON
+        run_command(['docker', 'pause', redis_container], check=False, timeout=60)
         try:
-            via_db = call(f'{a}/lab/redis/product/42?mode=distributed')
+            via_db = call(f'{base}/lab/redis/product/42?mode=distributed')
         finally:
-            sh(['docker', 'unpause', c], check=False, timeout=60)
-        def ok(r):
+            run_command(['docker', 'unpause', redis_container], check=False, timeout=60)
+
+        def has_tricky_name(response):
             try:
-                return json.loads(r['value'])['name'] == tricky
+                return json.loads(response['value'])['name'] == tricky
             except Exception:
                 return False
-        res['json_special_characters'] = {'loaded_ok': ok(via_redis), 'cached_ok': ok(cached) and cached['source'] == 'redis',
-                                          'db_fallback_ok': ok(via_db) and via_db['source'] == 'db-fallback'}
+        result['json_special_characters'] = {'loaded_ok': has_tricky_name(via_redis), 'cached_ok': has_tricky_name(cached) and cached['source'] == 'redis',
+                                          'db_fallback_ok': has_tricky_name(via_db) and via_db['source'] == 'db-fallback'}
     finally:
         rename(original)
         time.sleep(1)
 
     rounds = []
     for _ in range(3):
-        call(f'{a}/lab/redis/reset?id=42', 'POST')
+        call(f'{base}/lab/redis/reset?id=42', 'POST')
         time.sleep(0.5)
-        urls = [f'{a}/lab/redis/product/42?mode=local'] * 50
-        out = {}
+        urls = [f'{base}/lab/redis/product/42?mode=local'] * 50
+        holder = {}
+
         def fire():
-            out['r'] = parallel(urls, workers=50)
-        t = threading.Thread(target=fire)
-        t.start()
-        time.sleep(0.05)                                                    # leader is inside its 100 ms load
-        sh(['docker', 'pause', c], check=False, timeout=60)
-        t.join()
-        sh(['docker', 'unpause', c], check=False, timeout=60)
-        rs, ms = out['r']
-        rounds.append({'http_errors': sum('error' in r and 'source' not in r for r in rs),
-                       'sources': dict(collections.Counter(str(r.get('source')) for r in rs)),
-                       'fallback_p50_ms': round(statistics.median([m for r, m in zip(rs, ms) if r.get('source') == 'db-fallback'] or [0]), 1)})
+            holder['r'] = parallel(urls, workers=50)
+        firing_thread = threading.Thread(target=fire)
+        firing_thread.start()
+        time.sleep(0.05)  # leader is inside its 100 ms load
+        run_command(['docker', 'pause', redis_container], check=False, timeout=60)
+        firing_thread.join()
+        run_command(['docker', 'unpause', redis_container], check=False, timeout=60)
+        responses, latencies_ms = holder['r']
+        rounds.append({'http_errors': sum('error' in response and 'source' not in response for response in responses),
+                       'sources': dict(collections.Counter(str(response.get('source')) for response in responses)),
+                       'fallback_p50_ms': round(statistics.median([latency for response, latency in zip(responses, latencies_ms) if response.get('source') == 'db-fallback'] or [0]), 1)})
         time.sleep(1.5)
-    res['single_flight_outage'] = rounds
+    result['single_flight_outage'] = rounds
 
     loads = []
     for _ in range(3):
-        call(f'{a}/lab/redis/reset?id=42', 'POST')
-        parallel([f'{p}/lab/redis/product/42?mode=distributed' for p in (a, b) for _ in range(50)])
-        loads.append(call(f'{a}/lab/redis/loads?id=42')['loads'])
-    res['distributed_loads'] = loads
-    res['passed'] = (res['lock_release'].get('correct') is True and all(res['json_special_characters'].values())
-                     and all(r['http_errors'] == 0 for r in rounds) and loads == [1, 1, 1])
-    return res
+        call(f'{base}/lab/redis/reset?id=42', 'POST')
+        parallel([f'{instance_base}/lab/redis/product/42?mode=distributed' for instance_base in (base, second_base) for _ in range(50)])
+        loads.append(call(f'{base}/lab/redis/loads?id=42')['loads'])
+    result['distributed_loads'] = loads
+    result['passed'] = (result['lock_release'].get('correct') is True and all(result['json_special_characters'].values())
+                     and all(round_result['http_errors'] == 0 for round_result in rounds) and loads == [1, 1, 1])
+    return result
+
 
 def probe_correctness(port):
     base = f'http://127.0.0.1:{port}'
-    res = {}
+    result = {}
     runs = [call(f'{base}/lab/concurrency/reserve?mode=unsafe&stock=100&requests=200', 'POST') for _ in range(30)]
-    res['reserve_unsafe'] = {'runs': 30, 'incorrect': sum(not r['correct'] for r in runs), 'max_accepted': max(r['accepted'] for r in runs),
-                             'min_remaining': min(r['remaining'] for r in runs)}
+    result['reserve_unsafe'] = {'runs': 30, 'incorrect': sum(not run['correct'] for run in runs), 'max_accepted': max(run['accepted'] for run in runs),
+                             'min_remaining': min(run['remaining'] for run in runs)}
     for mode in ('lock', 'atomic'):
         runs = [call(f'{base}/lab/concurrency/reserve?mode={mode}&stock=100&requests=200', 'POST') for _ in range(30)]
-        res[f'reserve_{mode}'] = {'runs': 30, 'incorrect': sum(not r['correct'] for r in runs)}
+        result[f'reserve_{mode}'] = {'runs': 30, 'incorrect': sum(not run['correct'] for run in runs)}
     for single in ('false', 'true'):
-        for n in (32, 100):
-            loads = [call(f'{base}/lab/resources/stampede?single={single}&requests={n}')['loads'] for _ in range(10)]
-            res[f'stampede_single_{single}_{n}'] = {'requests': n, 'loads_min': min(loads), 'loads_max': max(loads)}
-    for n in (32, 100):
-        r = [call(f'{base}/lab/resources/pool?requests={n}&permits=5') for _ in range(5)]
-        res[f'pool_{n}_permits5'] = {'peak_max': max(x['peak'] for x in r), 'rejected_min': min(x['rejected'] for x in r), 'rejected_max': max(x['rejected'] for x in r)}
-    a = call(f'{base}/lab/di/instances?mode=shared')
-    b = call(f'{base}/lab/di/instances?mode=shared')
-    c = call(f'{base}/lab/di/instances?mode=request')
-    d = call(f'{base}/lab/di/instances?mode=request')
-    res['di'] = {'shared_same_id': a['id'] == b['id'], 'request_distinct_id': c['id'] != d['id']}
-    return res
+        for request_count in (32, 100):
+            loads = [call(f'{base}/lab/resources/stampede?single={single}&requests={request_count}')['loads'] for _ in range(10)]
+            result[f'stampede_single_{single}_{request_count}'] = {'requests': request_count, 'loads_min': min(loads), 'loads_max': max(loads)}
+    for request_count in (32, 100):
+        pool_runs = [call(f'{base}/lab/resources/pool?requests={request_count}&permits=5') for _ in range(5)]
+        result[f'pool_{request_count}_permits5'] = {'peak_max': max(run['peak'] for run in pool_runs), 'rejected_min': min(run['rejected'] for run in pool_runs), 'rejected_max': max(run['rejected'] for run in pool_runs)}
+    shared_first = call(f'{base}/lab/di/instances?mode=shared')
+    shared_second = call(f'{base}/lab/di/instances?mode=shared')
+    request_first = call(f'{base}/lab/di/instances?mode=request')
+    request_second = call(f'{base}/lab/di/instances?mode=request')
+    result['di'] = {'shared_same_id': shared_first['id'] == shared_second['id'], 'request_distinct_id': request_first['id'] != request_second['id']}
+    return result
 
-def probe_cpu(port, warm=5, n=15, count=100000, rounds=500):
+
+def probe_cpu(port, warmup_calls=5, measured_calls=15, count=100000, rounds=500):
     base = f'http://127.0.0.1:{port}'
-    out = {}
-    for label, q in [('sequential', 'sequential?'), *[(f'parallel-{w}', f'parallel?workers={w}&') for w in (2, 4, 8)]]:
-        url = f'{base}/lab/cpu/{q}count={count}&rounds={rounds}'
-        for _ in range(warm):
+    result = {}
+    for label, query in [('sequential', 'sequential?'), *[(f'parallel-{workers}', f'parallel?workers={workers}&') for workers in (2, 4, 8)]]:
+        url = f'{base}/lab/cpu/{query}count={count}&rounds={rounds}'
+        for _ in range(warmup_calls):
             call(url)
-        samples = [call(url) for _ in range(n)]
-        ms = sorted(float(s['elapsedNs']) / 1e6 for s in samples)
-        out[label] = {'median_ms': statistics.median(ms), 'min_ms': ms[0], 'max_ms': ms[-1], 'checksum': samples[0]['checksum'],
-                      'checksums_equal': len({s['checksum'] for s in samples}) == 1, 'processors': samples[0]['processors']}
-    out['all_checksums_equal'] = len({v['checksum'] for v in out.values() if isinstance(v, dict)}) == 1
-    return out
+        samples = [call(url) for _ in range(measured_calls)]
+        elapsed_ms = sorted(float(sample['elapsedNs']) / 1e6 for sample in samples)
+        result[label] = {'median_ms': statistics.median(elapsed_ms), 'min_ms': elapsed_ms[0], 'max_ms': elapsed_ms[-1], 'checksum': samples[0]['checksum'],
+                      'checksums_equal': len({sample['checksum'] for sample in samples}) == 1, 'processors': samples[0]['processors']}
+    result['all_checksums_equal'] = len({probe_value['checksum'] for probe_value in result.values() if isinstance(probe_value, dict)}) == 1
+    return result
 
 # ---- report ----------------------------------------------------------------------------------------
-def f(v, d=1):
-    return 'n/a' if v is None else (f'{v:.{d}f}' if isinstance(v, (int, float)) else str(v))
+def format_number(value, decimals=1):
+    return 'n/a' if value is None else (f'{value:.{decimals}f}' if isinstance(value, (int, float)) else str(value))
 
-def write_report(out, meta, results):
-    L = ['# HTTP benchmark report — measured local results', '',
+
+def write_report(run_dir, metadata, results):
+    lines = ['# HTTP benchmark report — measured local results', '',
          'Indicative measurements of these lab implementations on one workstation. Not universal framework rankings.', '',
-         f'- Run: `{out.name}`  ', f'- Host: {meta["processor"]}, {meta["logical_cpu_count"]} logical CPUs, {meta["os"]}  ',
+         f'- Run: `{run_dir.name}`  ', f'- Host: {metadata["processor"]}, {metadata["logical_cpu_count"]} logical CPUs, {metadata["os"]}  ',
          f'- Backend container quota: `cpus` per phase (default 4), `mem_limit` 2g. k6 {K6_IMAGE} in a container on the Compose network.  ',
          '- Each k6 row: constant-arrival-rate, 10 s unreported warm-up, then the measured duration. Latency in ms. Container CPU/memory sampled once mid-run.', '']
-    L += ['## Runtime identification', '', '| Phase | /lab/threads/info |', '|---|---|']
-    for ph in results:
-        L.append(f'| {ph["id"]} | `{json.dumps(ph.get("info"))}` |')
-    L += ['', '## k6 results', '', '| Phase | Experiment | Lab | Target rps | Achieved rps | p50 | p95 | p99 | max | Failed | Dropped | Max VUs | CPU | Memory |',
+    lines += ['## Runtime identification', '', '| Phase | /lab/threads/info |', '|---|---|']
+    for phase_result in results:
+        lines.append(f'| {phase_result["id"]} | `{json.dumps(phase_result.get("info"))}` |')
+    lines += ['', '## k6 results', '', '| Phase | Experiment | Lab | Target rps | Achieved rps | p50 | p95 | p99 | max | Failed | Dropped | Max VUs | CPU | Memory |',
           '|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|']
-    for ph in results:
-        for e in ph['k6']:
-            r = e['result'] or {}
-            if 'error' in r:
-                L.append(f'| {ph["id"]} | {e["id"]} | {e["lab"]} | {e["rate"]} | ERROR: {r["error"][:120]} |||||||||')
+    for phase_result in results:
+        for entry in phase_result['k6']:
+            result = entry['result'] or {}
+            if 'error' in result:
+                lines.append(f'| {phase_result["id"]} | {entry["id"]} | {entry["lab"]} | {entry["rate"]} | ERROR: {result["error"][:120]} |||||||||')
                 continue
-            c = r.get('container', {})
-            L.append(f'| {ph["id"]} | {e["id"]} | {e["lab"]} | {e["rate"]} | {f(r["rps"])} | {f(r["p50"],2)} | {f(r["p95"],2)} | {f(r["p99"],2)} | {f(r["max"],1)} | '
-                     f'{f((r["failed_rate"] or 0)*100,2)}% | {r["dropped"]} | {f(r["vus_max"],0)} | {c.get("cpu","n/a")} | {c.get("mem","n/a")} |')
+            container_stats = result.get('container', {})
+            lines.append(f'| {phase_result["id"]} | {entry["id"]} | {entry["lab"]} | {entry["rate"]} | {format_number(result["rps"])} | {format_number(result["p50"],2)} | {format_number(result["p95"],2)} | {format_number(result["p99"],2)} | {format_number(result["max"],1)} | '
+                     f'{format_number((result["failed_rate"] or 0)*100,2)}% | {result["dropped"]} | {format_number(result["vus_max"],0)} | {container_stats.get("cpu","n/a")} | {container_stats.get("mem","n/a")} |')
     groups = {}
-    for ph in results:
-        for e in ph['k6']:
-            if e.get('rep') and 'error' not in (e['result'] or {}):
-                groups.setdefault((ph['id'], e['id'], e['lab'], e['rate']), []).append(e['result'])
+    for phase_result in results:
+        for entry in phase_result['k6']:
+            if entry.get('rep') and 'error' not in (entry['result'] or {}):
+                groups.setdefault((phase_result['id'], entry['id'], entry['lab'], entry['rate']), []).append(entry['result'])
     if groups:
-        L += ['', '## Repeatability — median [min – max] over repetitions', '',
+        lines += ['', '## Repeatability — median [min – max] over repetitions', '',
               '| Phase | Experiment | Lab | Target rps | n | Achieved rps | p50 ms | p99 ms | Dropped | Failed % |', '|---|---|---|---:|---:|---|---|---|---|---|']
-        def mm(vals, d=1):
-            vals = [v for v in vals if v is not None]
-            return f'{f(statistics.median(vals), d)} [{f(min(vals), d)} – {f(max(vals), d)}]' if vals else 'n/a'
-        for (pid, eid, lab, rate), rs in groups.items():
-            L.append(f'| {pid} | {eid} | {lab} | {rate} | {len(rs)} | {mm([x["rps"] for x in rs])} | {mm([x["p50"] for x in rs], 2)} | {mm([x["p99"] for x in rs], 2)} | '
-                     f'{mm([x["dropped"] for x in rs], 0)} | {mm([(x["failed_rate"] or 0) * 100 for x in rs], 2)} |')
+
+        def median_range(values, decimals=1):
+            values = [value for value in values if value is not None]
+            return f'{format_number(statistics.median(values), decimals)} [{format_number(min(values), decimals)} – {format_number(max(values), decimals)}]' if values else 'n/a'
+        for (phase_id, experiment_id, lab, rate), repeat_results in groups.items():
+            lines.append(f'| {phase_id} | {experiment_id} | {lab} | {rate} | {len(repeat_results)} | {median_range([run_result["rps"] for run_result in repeat_results])} | {median_range([run_result["p50"] for run_result in repeat_results], 2)} | {median_range([run_result["p99"] for run_result in repeat_results], 2)} | '
+                     f'{median_range([run_result["dropped"] for run_result in repeat_results], 0)} | {median_range([(run_result["failed_rate"] or 0) * 100 for run_result in repeat_results], 2)} |')
     for key, title in (('di2', 'DI captive / mutable state (Lab 06)'), ('events', 'Transactional events (Lab 07)'), ('pinning', 'Virtual-thread pinning (Lab 04)'), ('redis', 'Redis shared cache stampede (Lab 08)'), ('redis2', 'Redis consistency and outage (Lab 08)')):
-        rows = [(ph, ph[key]) for ph in results if ph.get(key)]
+        rows = [(phase_result, phase_result[key]) for phase_result in results if phase_result.get(key)]
         if rows:
-            L += ['', f'## Probe: {title}', '']
-            for ph, c in rows:
-                L += [f'### {ph["id"]}', '', '```json', json.dumps(c, indent=1), '```', '']
-    cpu_rows = [(ph, ph['cpu']) for ph in results if ph.get('cpu') and 'error' not in ph['cpu']]
+            lines += ['', f'## Probe: {title}', '']
+            for phase_result, probe_result in rows:
+                lines += [f'### {phase_result["id"]}', '', '```json', json.dumps(probe_result, indent=1), '```', '']
+    cpu_rows = [(phase_result, phase_result['cpu']) for phase_result in results if phase_result.get('cpu') and 'error' not in phase_result['cpu']]
     if cpu_rows:
-        L += ['', '## CPU probe (Lab 05) — elapsed ms per request, median of 15 after 5 warm-ups (count=100000, rounds=500)', '',
+        lines += ['', '## CPU probe (Lab 05) — elapsed ms per request, median of 15 after 5 warm-ups (count=100000, rounds=500)', '',
               '| Phase | CPU quota | Visible processors | sequential | parallel-2 | parallel-4 | parallel-8 | Speed-up 8 vs seq | Checksums equal |', '|---|---:|---:|---:|---:|---:|---:|---:|---|']
-        for ph, c in cpu_rows:
-            L.append(f'| {ph["id"]} | {ph["cpus"]} | {c["sequential"]["processors"]} | ' + ' | '.join(f(c[k]["median_ms"], 1) for k in ('sequential', 'parallel-2', 'parallel-4', 'parallel-8')) +
-                     f' | {c["sequential"]["median_ms"]/c["parallel-8"]["median_ms"]:.2f}x | {c["all_checksums_equal"]} |')
-    cor = [(ph, ph['correctness']) for ph in results if ph.get('correctness')]
-    if cor:
-        L += ['', '## Correctness probes (Labs 02, 06, 08)', '']
-        for ph, c in cor:
-            L += [f'### {ph["id"]}', '', '```json', json.dumps(c, indent=1), '```', '']
-    L += ['', 'Raw k6 summaries (`*.json`), `probes.json` and `environment.json` are stored next to this report.']
-    (out / 'REPORT.md').write_text('\n'.join(L) + '\n', encoding='utf-8')
+        for phase_result, cpu_result in cpu_rows:
+            lines.append(f'| {phase_result["id"]} | {phase_result["cpus"]} | {cpu_result["sequential"]["processors"]} | ' + ' | '.join(format_number(cpu_result[column]["median_ms"], 1) for column in ('sequential', 'parallel-2', 'parallel-4', 'parallel-8')) +
+                     f' | {cpu_result["sequential"]["median_ms"]/cpu_result["parallel-8"]["median_ms"]:.2f}x | {cpu_result["all_checksums_equal"]} |')
+    correctness_rows = [(phase_result, phase_result['correctness']) for phase_result in results if phase_result.get('correctness')]
+    if correctness_rows:
+        lines += ['', '## Correctness probes (Labs 02, 06, 08)', '']
+        for phase_result, correctness in correctness_rows:
+            lines += [f'### {phase_result["id"]}', '', '```json', json.dumps(correctness, indent=1), '```', '']
+    lines += ['', 'Raw k6 summaries (`*.json`), `probes.json` and `environment.json` are stored next to this report.']
+    (run_dir / 'REPORT.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--only', default='', help='comma-separated phase ids (prefix match)')
-    ap.add_argument('--list', action='store_true')
-    ap.add_argument('--note', default='')
-    a = ap.parse_args()
-    phases = [p for p in PHASES if not a.only or any(p['id'].startswith(x) for x in a.only.split(','))]
-    if a.list:
-        for p in phases:
-            print(p['id'], '-', p['title'], '-', [e['id'] for e in p['experiments']], p['probes'])
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--only', default='', help='comma-separated phase ids (prefix match)')
+    parser.add_argument('--list', action='store_true')
+    parser.add_argument('--note', default='')
+    args = parser.parse_args()
+    phases = [phase_spec for phase_spec in PHASES if not args.only or any(phase_spec['id'].startswith(prefix) for prefix in args.only.split(','))]
+    if args.list:
+        for phase_spec in phases:
+            print(phase_spec['id'], '-', phase_spec['title'], '-', [experiment['id'] for experiment in phase_spec['experiments']], phase_spec['probes'])
         return
-    out = ROOT / 'reports' / 'http-runs' / datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-    out.mkdir(parents=True)
-    meta = {'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'os': platform.platform(), 'processor': a.note or platform.processor(),
-            'logical_cpu_count': os.cpu_count(), 'docker': sh(['docker', 'version', '--format', '{{.Server.Version}}'], check=False).stdout.strip(),
-            'k6_image': K6_IMAGE, 'phases': [p['id'] for p in phases], 'status': 'running',
-            'git_commit': sh(['git', 'rev-parse', 'HEAD'], check=False).stdout.strip(),
-            'git_dirty_files': len([l for l in sh(['git', 'status', '--porcelain'], check=False).stdout.splitlines() if l.strip()]),
+    run_dir = ROOT / 'reports' / 'http-runs' / datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    run_dir.mkdir(parents=True)
+    metadata = {'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'os': platform.platform(), 'processor': args.note or platform.processor(),
+            'logical_cpu_count': os.cpu_count(), 'docker': run_command(['docker', 'version', '--format', '{{.Server.Version}}'], check=False).stdout.strip(),
+            'k6_image': K6_IMAGE, 'phases': [phase_spec['id'] for phase_spec in phases], 'status': 'running',
+            'git_commit': run_command(['git', 'rev-parse', 'HEAD'], check=False).stdout.strip(),
+            'git_dirty_files': len([line for line in run_command(['git', 'status', '--porcelain'], check=False).stdout.splitlines() if line.strip()]),
             'workload': {'products': 100000, 'warmup': '10 s (30 s for >= 1000 req/s), one per experiment', 'measure': 'per experiment, usually 30 s',
                          'executor': 'k6 constant-arrival-rate', 'backend_limits': 'cpus per phase (default 4), mem_limit 2g',
-                         'upstream_mock': '100/200/300 ms', 'repetitions': {p['id']: p.get('repeat', 1) for p in phases}}}
-    (out / 'environment.json').write_text(json.dumps(meta, indent=2))
-    sh(['docker', 'pull', '-q', K6_IMAGE], check=False, timeout=600)
+                         'upstream_mock': '100/200/300 ms', 'repetitions': {phase_spec['id']: phase_spec.get('repeat', 1) for phase_spec in phases}}}
+    (run_dir / 'environment.json').write_text(json.dumps(metadata, indent=2))
+    run_command(['docker', 'pull', '-q', K6_IMAGE], check=False, timeout=600)
     results = []
     try:
-        for ph in phases:
-            print(f'== {ph["id"]}', flush=True)
-            env, info = start(ph)
-            port = BACKENDS[ph['backend']]['port']
-            r = {'id': ph['id'], 'title': ph['title'], 'cpus': ph['cpus'], 'env': ph['env'], 'info': info, 'k6': []}
-            reps = ph.get('repeat', 1)
-            for e in ph['experiments']:
+        for phase_spec in phases:
+            print(f'== {phase_spec["id"]}', flush=True)
+            env, info = start(phase_spec)
+            port = BACKENDS[phase_spec['backend']]['port']
+            phase_result = {'id': phase_spec['id'], 'title': phase_spec['title'], 'cpus': phase_spec['cpus'], 'env': phase_spec['env'], 'info': info, 'k6': []}
+            repetitions = phase_spec.get('repeat', 1)
+            for experiment in phase_spec['experiments']:
                 settle(port)
-                run_k6(ph, e, out, measured=False)          # one warm-up per experiment, then `reps` measured runs
-                for i in range(1, reps + 1):
-                    if i > 1:
+                run_k6(phase_spec, experiment, run_dir, measured=False)  # one warm-up per experiment, then `repetitions` measured runs
+                for repetition in range(1, repetitions + 1):
+                    if repetition > 1:
                         settle(port)
-                    res = run_k6(ph, e, out, rep=i if reps > 1 else None)
-                    res['settled_after'] = settle(port)
-                    print(f'   {e["id"]}{f" r{i}" if reps > 1 else ""}: {json.dumps(res)}', flush=True)
-                    r['k6'].append({**e, 'rep': i if reps > 1 else None, 'result': res})
+                    result = run_k6(phase_spec, experiment, run_dir, repetition=repetition if repetitions > 1 else None)
+                    result['settled_after'] = settle(port)
+                    print(f'   {experiment["id"]}{f" r{repetition}" if repetitions > 1 else ""}: {json.dumps(result)}', flush=True)
+                    phase_result['k6'].append({**experiment, 'rep': repetition if repetitions > 1 else None, 'result': result})
             settle(port)
             probes = {'correctness': probe_correctness, 'cpu': probe_cpu, 'di2': probe_di2, 'events': probe_events, 'pinning': probe_pinning, 'redis': probe_redis,
                       'ownership': probe_ownership, 'failure': probe_failure, 'staleness': probe_staleness, 'redis2': probe_redis2,
                       'outage': probe_outage, 'redis_regression': probe_redis_regression}
-            for name in ph['probes']:
+            for name in phase_spec['probes']:
                 try:
-                    r[name] = probes[name](port)
-                except Exception as ex:
-                    r[name] = {'error': repr(ex)}
-                print(f'   probe {name}: {json.dumps(r[name])[:400]}', flush=True)
-            results.append(r)
-            (out / 'probes.json').write_text(json.dumps(results, indent=1))
-            write_report(out, meta, results)
-        meta['status'] = 'completed'
-    except BaseException as ex:
-        meta['status'] = f'failed: {ex}'
+                    phase_result[name] = probes[name](port)
+                except Exception as error:
+                    phase_result[name] = {'error': repr(error)}
+                print(f'   probe {name}: {json.dumps(phase_result[name])[:400]}', flush=True)
+            results.append(phase_result)
+            (run_dir / 'probes.json').write_text(json.dumps(results, indent=1))
+            write_report(run_dir, metadata, results)
+        metadata['status'] = 'completed'
+    except BaseException as error:
+        metadata['status'] = f'failed: {error}'
         raise
     finally:
-        meta['finished_utc'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        (out / 'environment.json').write_text(json.dumps(meta, indent=2))
+        metadata['finished_utc'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        (run_dir / 'environment.json').write_text(json.dumps(metadata, indent=2))
         if results:
-            write_report(out, meta, results)
-        print(out / 'REPORT.md')
+            write_report(run_dir, metadata, results)
+        print(run_dir / 'REPORT.md')
+
 
 if __name__ == '__main__':
     main()

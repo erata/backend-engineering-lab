@@ -14,6 +14,7 @@ import socket
 
 DELAYS = {'/product': .1, '/inventory': .2, '/pricing': .3}
 
+
 async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     sock = writer.get_extra_info('socket')
     if sock is not None:
@@ -24,7 +25,7 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
             if not request_line:
                 break
             keep_alive = True
-            while True:                                   # headers; GET requests carry no body
+            while True:  # headers; GET requests carry no body
                 header = await reader.readline()
                 if header in (b'\r\n', b'\n', b''):
                     break
@@ -48,9 +49,11 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     finally:
         writer.close()
 
+
 async def main():
     server = await asyncio.start_server(handle, '0.0.0.0', 8090, backlog=4096)
     async with server:
         await server.serve_forever()
+
 
 asyncio.run(main())
